@@ -199,6 +199,8 @@ Once the loader is reachable: get its `product` and `screen`, request `oem memma
 and `oem log`, fetch the staged log, then return to Android. If USB fails, the
 permitted logdump partition can be read back from Android for diagnosis.
 
+- [Hardware buttons (power, volume up, volume down)](ACE5-BUTTONS.md): the PMIC arbiter v7, the PON block, a GPIO pin as its own peripheral, and the boot arguments used to find them.
+
 ## Still required for iOS on the phone
 
 - Investigate why USB recovery failed on the initial run. The 180-second touch
