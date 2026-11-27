@@ -125,14 +125,18 @@ SILEO_BIN="chmod cp mkdir mv rm"
 # (libredwood-tweaks is the tweak loader of the package manager's prefix, src/inject_tweaks.c: in
 # SpringBoard the library above opens it, here it is named for the programs that have no library of
 # ours -- Settings, where a tweak's own pane belongs. Add a program's name to have tweaks in it.)
+# Everything in INJECT becomes etc/inject.conf, line by line, and init hands that file to the
+# kernel whole -- so no comments may live inside the value: they would be parsed as a library name
+# and, worse, count against the kernel's 512-byte conf buffer and truncate the real entries. The
+# block below is 415 bytes with the two tweak lines in it.
+#
+# The tweak loader used to be named for Preferences alone (SpringBoard gets it from inject_sb).
+# Everything else that could have said what its exception was -- the eleven processes of the
+# 18 November run -- had no loader in it, so RedwoodExc.dylib sat in the prefix unopened.
 INJECT=${INJECT-"/redwood/lib/libredwood.dylib backboardd containermanagerd containermanagerd_system
 /redwood/lib/libredwood-sb.dylib SpringBoard
 /redwood/lib/libredwood-media.dylib mediaserverd
 /redwood/lib/libredwood-app.dylib Sileo
-# The tweak loader used to be inserted into Preferences alone (SpringBoard gets it from
-# inject_sb). Everything else that could have said what its exception was -- the eleven processes
-# of the 18 November run -- had no loader in it, so RedwoodExc.dylib sat in the prefix unopened.
-# The kernel matches these names exactly and its conf buffer is 512 bytes: this list is 415.
 /redwood/lib/libredwood-tweaks.dylib Preferences MobileMail Music AppleTV Podcasts Photos
 /redwood/lib/libredwood-tweaks.dylib MobileSafari MobileCal AppStore MobileSMS MobileNotes Shortcuts Health"}
 # STOREFRONT=1: and a library of ours inside appstored as well (src/inject_store.c). It is not in the
