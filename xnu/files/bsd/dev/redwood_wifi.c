@@ -4676,14 +4676,29 @@ redwood_pcie_probe(uint32_t step)
 	 * and is the one Android's log shows: assert the endpoint's reset, bring the PHY up, release the
 	 * reset, train the link. */
 	{
-		printf("wifi: PCIe: step 5: PERST (gpio 94) low, hold, then high\n");
+		/* The three pins the board's device tree names (pcie0_perst_default, pcie0_clkreq_default,
+		 * pcie0_wake_default and cnss_wlan_en_active):
+		 *
+		 *   gpio94  PERST#  output, pull down, 2 mA      -- held asserted through the PHY's sequence
+		 *   gpio95  CLKREQ# function 2 (pcie0_clk_req_n) -- without it the link cannot train: the
+		 *                                                    endpoint waits for the clock request line
+		 *   gpio96  WAKE#   input, pull up
+		 *
+		 * TLMM register 0x0 per pin, bits 0-1 pull (0 none, 1 down, 3 up), 2-4 function (3 = GPIO),
+		 * 6-8 drive (2 mA * (n+1)), 9 output enable; 0x4 is the level, bit 1 out, bit 0 in.
+		 *
+		 * gpio95 was left as GPIO in the first run of this step. That is one of the things that
+		 * keeps a link at "not L0" while everything else looks right. */
 		if (tlmm != 0) {
-			wr(tlmm + 0x1000UL * 94UL, 0x2 | (3u << 2) | (2u << 6) | (1u << 9));
-			wr(tlmm + 0x1000UL * 94UL + 4, 0);        /* PERST asserted (low) */
+			wr(tlmm + 0x1000UL * 95UL, (2u << 2) | (2u << 6));          /* CLKREQ: function 2, 2 mA */
+			wr(tlmm + 0x1000UL * 96UL, (1u << 0) | (3u << 2) | (3u << 6)); /* WAKE: GPIO in, pull up, 8 mA */
+			printf("wifi: PCIe: CLKREQ (gpio 95) mux cfg %#x, WAKE (gpio 96) cfg %#x\n",
+			    rd(tlmm + 0x1000UL * 95UL), rd(tlmm + 0x1000UL * 96UL));
+			wr(tlmm + 0x1000UL * 94UL, (1u << 0) | (3u << 2) | (0u << 6) | (1u << 9)); /* PERST out, pull down, 2 mA */
+			wr(tlmm + 0x1000UL * 94UL + 4, 0);        /* asserted (low) ... */
 			delay_for_interval(10, NSEC_PER_MSEC);
-			wr(tlmm + 0x1000UL * 94UL + 4, 2);        /* and released */
-			delay_for_interval(20, NSEC_PER_MSEC);
-			printf("wifi: PCIe: PERST released, level %u\n", rd(tlmm + 0x1000UL * 94UL + 4) & 1);
+			printf("wifi: PCIe: step 5: PERST asserted (gpio 94 cfg %#x, level %u)\n",
+			    rd(tlmm + 0x1000UL * 94UL), rd(tlmm + 0x1000UL * 94UL + 4) & 1);
 		}
 
 		printf("wifi: PCIe: PHY power-down first (offset 0x240)\n");
@@ -4699,6 +4714,29 @@ redwood_pcie_probe(uint32_t step)
 		}
 		printf("wifi: PCIe: PHY sequence applied, last offset %#x\n",
 		    pcie_phy_sequence[sizeof(pcie_phy_sequence) / sizeof(pcie_phy_sequence[0]) - 1].offset);
+
+		/* The PHY's PLL has to be locked before the endpoint is let go: mainline's qcom driver
+		 * powers the PHY (which waits for exactly this bit), deasserts the reset second, and the
+		 * link trains on its own after that. The first version of this step released PERST before
+		 * the PHY was even programmed -- an endpoint that never saw a stable reference clock. */
+		{
+			uint32_t pll = 0;
+
+			for (unsigned i = 0; i < 100; i++) {
+				pll = rd(phy + 0x214UL);
+				if (pll & (1u << 6)) {
+					break;
+				}
+				delay_for_interval(10, NSEC_PER_MSEC);
+			}
+			printf("wifi: PCIe: PHY status %#x after the sequence: PLL %s\n", pll,
+			    (pll & (1u << 6)) ? "locked" : "NOT locked");
+		}
+		if (tlmm != 0) {
+			wr(tlmm + 0x1000UL * 94UL + 4, 2);        /* PERST released (high) */
+			delay_for_interval(20, NSEC_PER_MSEC);
+			printf("wifi: PCIe: PERST released, level %u\n", rd(tlmm + 0x1000UL * 94UL + 4) & 1);
+		}
 		if (step < 6) return;
 
 		/* the PHY says whether its PLL locked: bit 6 of the status register the device tree names */
