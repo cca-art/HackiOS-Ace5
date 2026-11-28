@@ -4579,10 +4579,20 @@ static const struct {
 static void
 pcie_show_power(void)
 {
-	if (!cmd_db_there()) {
-		printf("wifi: PCIe: RPMh's cmd-db is not at %#lx: the supplies cannot be looked up\n",
-		    (unsigned long)CMD_DB_PHYS);
+	/* The two mappings, each checked: ml_io_map can fail, and cmd_db_there() dereferences its
+	 * pointer before asking whether that went well -- which is what the 11:18 run died of, with
+	 * the log ending on the last line of step 2. */
+	if (cmd_db == NULL) {
+		cmd_db = (const struct cmd_db_header *)ml_io_map_wcomb(CMD_DB_PHYS, CMD_DB_SIZE);       /* memory, not registers */
+	}
+	if (cmd_db == NULL || !cmd_db_there()) {
+		printf("wifi: PCIe: RPMh's cmd-db is not at %#lx (pointer %p): the supplies cannot be looked up\n",
+		    (unsigned long)CMD_DB_PHYS, (const void *)cmd_db);
 		return;
+	}
+	need(&rsc);
+	if (rsc.base == 0) {
+		printf("wifi: PCIe: the sequencer at %#x did not map: its slots are not read\n", rsc.phys);
 	}
 	printf("wifi: PCIe: step 2b: the radio's seven supplies, as RPMh knows them\n");
 	for (unsigned i = 0; i < sizeof(wifi_rails) / sizeof(wifi_rails[0]); i++) {
@@ -4596,7 +4606,7 @@ pcie_show_power(void)
 		printf("wifi: PCIe:   %-15s %-7s address %#010x, want %u mV", wifi_rails[i].supply,
 		    wifi_rails[i].resource, entry->address, wifi_rails[i].microvolt / 1000);
 		/* what the sequencer's slots hold for that address: a vote that is already there */
-		for (unsigned t = 0; t < 8; t++) {
+		for (unsigned t = 0; rsc.base != 0 && t < 8; t++) {
 			uint32_t enabled = rd(rsc.base + RSC_TCS(t) + TCS_ENABLED);
 
 			for (unsigned c = 0; c < 16; c++) {
