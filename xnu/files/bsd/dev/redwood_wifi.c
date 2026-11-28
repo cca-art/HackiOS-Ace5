@@ -4538,6 +4538,80 @@ redwood_pcie_thread(void *parameter, __unused wait_result_t result)
 	redwood_pcie_probe(pcie_probe_step);
 }
 
+/* ---- step 2b: what powers the radio ------------------------------------------------------------ */
+
+/*
+ * qcom,cnss-kiwi names SEVEN supplies, and every one is an RPMh regulator -- a rail the
+ * application processor has to VOTE for through the sequencer before it has any voltage at all.
+ * They were read out of the phone's own device tree: the property, the qcom,resource-name of the
+ * regulator node it points at (which is the id in RPMh's cmd-db), and that node's qcom,init-voltage.
+ *
+ *   vdd-wlan       smpi4    852 mV     pm_v8_s4       the module's own core
+ *   vdd-wlan-aon   smpc2    852 mV     pm_v6c_s2      the always-on part
+ *   vdd-wlan-dig   smpc3    976 mV     pm_v6c_s3      the digital part
+ *   vdd-wlan-rfa1  smpc6   1856 mV     pm_v6c_s6      the power amplifier, 1
+ *   vdd-wlan-rfa2  smpc1   1256 mV     pm_v6c_s1      the power amplifier, 2
+ *   vdd-wlan-io    ldob15 1800 mV     pm_humu_l15    its IO
+ *   vdd-wlan-io12  ldoc3  1200 mV     pm_v6c_l3      its IO, 1.2 V
+ *
+ * This was the thing the first five steps of the PCIe bring-up never did: the link sat at LTSSM 0
+ * (Detect) with everything else in order, because nothing had turned the module on. Note that an
+ * UNPOWERED chip clamps its own PERST# input low through its ESD diodes, which is why the pad read
+ * back 0 even with the pin driving high -- that reading was not the bug it looked like.
+ *
+ * Reading only, here: the addresses RPMh uses for them and whatever the sequencer's slots already
+ * hold (the boot loader's votes are visible in them). The votes themselves are the next step.
+ */
+static const struct {
+	const char *supply;
+	const char *resource;
+	uint32_t microvolt;
+} wifi_rails[] = {
+	{ "vdd-wlan",      "smpi4",  852000 },
+	{ "vdd-wlan-aon",  "smpc2",  852000 },
+	{ "vdd-wlan-dig",  "smpc3",  976000 },
+	{ "vdd-wlan-rfa1", "smpc6", 1856000 },
+	{ "vdd-wlan-rfa2", "smpc1", 1256000 },
+	{ "vdd-wlan-io",   "ldob15", 1800000 },
+	{ "vdd-wlan-io12", "ldoc3",  1200000 },
+};
+
+static void
+pcie_show_power(void)
+{
+	if (!cmd_db_there()) {
+		printf("wifi: PCIe: RPMh's cmd-db is not at %#lx: the supplies cannot be looked up\n",
+		    (unsigned long)CMD_DB_PHYS);
+		return;
+	}
+	printf("wifi: PCIe: step 2b: the radio's seven supplies, as RPMh knows them\n");
+	for (unsigned i = 0; i < sizeof(wifi_rails) / sizeof(wifi_rails[0]); i++) {
+		const struct cmd_db_entry *entry = rpmh_resource(wifi_rails[i].resource, 0);
+		unsigned found = 0;
+
+		if (entry == NULL) {
+			printf("wifi: PCIe:   %-15s %-7s NOT in cmd-db\n", wifi_rails[i].supply, wifi_rails[i].resource);
+			continue;
+		}
+		printf("wifi: PCIe:   %-15s %-7s address %#010x, want %u mV", wifi_rails[i].supply,
+		    wifi_rails[i].resource, entry->address, wifi_rails[i].microvolt / 1000);
+		/* what the sequencer's slots hold for that address: a vote that is already there */
+		for (unsigned t = 0; t < 8; t++) {
+			uint32_t enabled = rd(rsc.base + RSC_TCS(t) + TCS_ENABLED);
+
+			for (unsigned c = 0; c < 16; c++) {
+				if (rd(rsc.base + RSC_TCS(t) + TCS_COMMAND(c) + 4) != entry->address) {
+					continue;
+				}
+				printf("; TCS %u/%u = %#x%s", t, c, rd(rsc.base + RSC_TCS(t) + TCS_COMMAND(c) + 8),
+				    enabled & (1u << c) ? " (enabled)" : "");
+				found++;
+			}
+		}
+		printf("%s\n", found == 0 ? "; nothing voted" : "");
+	}
+}
+
 static void
 redwood_pcie_probe(uint32_t step)
 {
@@ -4632,6 +4706,10 @@ redwood_pcie_probe(uint32_t step)
 			printf("wifi: PCIe: step 2: votes after 0x52008 = %#x, 0x52000 = %#x\n",
 			    rd(gcc + GCC_PCIE0_VOTE8), rd(gcc + GCC_PCIE0_VOTE0));
 		}
+	}
+	/* step 2b: the supplies the module needs, read through RPMh's own tables (no writes here) */
+	if (step >= 2) {
+		pcie_show_power();
 	}
 	if (step < 3) return;
 
