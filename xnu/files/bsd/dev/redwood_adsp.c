@@ -630,6 +630,8 @@ static struct block aoss = { "mailbox", 0x0c300000, 0x400 };
 #define IPCC_LPASS              3u              /* dt: <&ipcc 3 ...> of smp2p-adsp and glink-edge */
 #define IPCC_GLINK              0u
 #define IPCC_SMP2P              2u
+#define IPCC_BIT_GLINK          (1u << IPCC_GLINK)     /* the signal is one bit of the enable and send words */
+#define IPCC_BIT_SMP2P          (1u << IPCC_SMP2P)
 
 static struct block ipcc = { "ipcc", 0x00406000, 0x1000 };      /* dt: /soc/qcom,ipcc@406000 */
 
@@ -1146,6 +1148,9 @@ step_survey(void)
 #define ADSP_MEMORY             0x9df00000u     /* dt: reserved-memory adspslpi_region@9df00000 */
 #define ADSP_MEMORY_SIZE        0x05280000u     /* 86.5 MB, the adspslpi region */
 #define PAS_ADSP                1               /* dt: qcom,pas-id */
+#define ADSP_DTB_MEMORY         0x9de80000u     /* dt: q6_adsp_dtb_region@9de80000, 0x80000 */
+#define ADSP_DTB_SIZE           0x80000u
+#define PAS_ADSP_DTB            0x24            /* Linux sm8550_adsp_resource.dtb_pas_id */
 
 
 /*
