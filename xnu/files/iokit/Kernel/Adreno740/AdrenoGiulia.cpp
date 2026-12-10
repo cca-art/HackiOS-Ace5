@@ -137,6 +137,15 @@ makeNode(const char *name, const char *compatible, const struct giuliaWindow *wi
         node->release();
         return NULL;
     }
+    /* registerService() only publishes entries whose parent chain reaches the
+     * registry root; a bare node would be "not registry member" and every
+     * service attached to it would be invisible to serviceMatching(). */
+    IOService *root = IOService::getServiceRoot();
+    if (root == NULL || !node->attach(root)) {
+        IOLog("AdrenoGiulia: %s has no registry root\n", name);
+        node->release();
+        return NULL;
+    }
     node->registerService();
     return node;
 }
@@ -159,13 +168,13 @@ static const struct giuliaWindow gpuWindows[] = {
     { 0x3d9e000ull, 0x2000ull },
 };
 
-static bool
+static IOService *
 startGmuService(void)
 {
     IOService *node = makeNode("adreno-gmu", "qcom,gen7-gmu", gmuWindows,
         sizeof(gmuWindows) / sizeof(gmuWindows[0]));
     if (node == NULL) {
-        return false;
+        return NULL;
     }
     NativeAdrenoGmuService *service = new NativeAdrenoGmuService;
     if (service == NULL || !service->init()) {
@@ -173,7 +182,7 @@ startGmuService(void)
             service->release();
         }
         node->release();
-        return false;
+        return NULL;
     }
     /* getDeviceMemoryWithIndex() reads "IODeviceMemory" from the object it is called on,
      * which is the service, not its provider: give it the same array. */
@@ -182,13 +191,14 @@ startGmuService(void)
         IOLog("AdrenoGiulia: the GMU service did not start\n");
         service->release();
         node->release();
-        return false;
+        return NULL;
     }
     IOLog("AdrenoGiulia: GMU service started\n");
-    return true;
+    return service;
 }
 
 extern "C" IOService * native_adreno_create_gpu_service(void);
+extern "C" void native_adreno_set_peer_services(IOService *gmu, IOService *smmu);
 static IOService *gGpuService;   /* kept: the service outlives this call */
 
 static bool
@@ -206,14 +216,17 @@ startGpuService(void)
         node->setProperty("iommus", data);
         data->release();
     }
+    IOLog("AdrenoGiulia: creating the GPU service\n");
     IOService *service = gGpuService = native_adreno_create_gpu_service();
     if (service == NULL) {
         IOLog("AdrenoGiulia: the GPU service was not made\n");
         node->release();
         return false;
     }
+    IOLog("AdrenoGiulia: GPU service made, starting it\n");
     /* The driver reads the windows from the object it is called on, which is the service. */
     service->setDeviceMemory(node->getDeviceMemory());
+    IOLog("AdrenoGiulia: GPU service windows set, attaching\n");
     if (!service->attach(node) || !service->start(node)) {
         IOLog("AdrenoGiulia: the GPU service did not start\n");
         service->release();
@@ -224,17 +237,20 @@ startGpuService(void)
     return true;
 }
 
-static bool
+static IOService *
 startSmmuService(void)
 {
     IOService *node = makeNode("adreno-smmu", "qcom,qsmmu-v500",
         smmuWindows, sizeof(smmuWindows) / sizeof(smmuWindows[0]));
     if (node == NULL) {
-        return false;
+        return NULL;
     }
-    OSNumber *cells = OSNumber::withNumber((unsigned long long)2, 32);
+    /* NativeAdrenoSmmuService reads this as OSData bytes and republishes it as
+     * an OSNumber, so hand it the raw cells rather than an OSNumber. */
+    uint32_t cellsValue = 2;
+    OSData *cells = OSData::withBytes(&cellsValue, sizeof(cellsValue));
     if (cells != NULL) {
-        node->setProperty("iommu-cells", cells);
+        node->setProperty("#iommu-cells", cells);
         cells->release();
     }
     NativeAdrenoSmmuService *service = new NativeAdrenoSmmuService;
@@ -243,17 +259,17 @@ startSmmuService(void)
             service->release();
         }
         node->release();
-        return false;
+        return NULL;
     }
     service->setDeviceMemory(node->getDeviceMemory());
     if (!service->attach(node) || !service->start(node)) {
         IOLog("AdrenoGiulia: the SMMU service did not start\n");
         service->release();
         node->release();
-        return false;
+        return NULL;
     }
     IOLog("AdrenoGiulia: SMMU service started\n");
-    return true;
+    return service;
 }
 
 /*
@@ -280,6 +296,24 @@ giuliaAdrenoLateLog(void *, wait_result_t)
             gGmuState == 1 ? "up" : gGmuState == 0 ? "down" : "not asked",
             gSmmuState == 1 ? "up" : gSmmuState == 0 ? "down" : "not asked",
             gGpuState == 1 ? "up" : gGpuState == 0 ? "down" : "not asked");
+        {
+            /* Where the display stack stands: who publishes the framebuffer service
+             * CoreAnimation asks for, and what the boot console left us. */
+            OSDictionary *m = IOService::serviceMatching("IOMobileFramebuffer");
+            IOService *f = m ? IOService::copyMatchingService(m) : NULL;
+            if (m) m->release();
+            OSDictionary *m2 = IOService::serviceMatching("AppleCLCD");
+            IOService *c = m2 ? IOService::copyMatchingService(m2) : NULL;
+            if (m2) m2->release();
+            PE_Video console = {};
+            bool haveConsole = PE_current_console(&console) == 0;
+            IOLog("AdrenoGiulia: display: IOMobileFramebuffer=%s AppleCLCD=%s console=%d %ux%u\n",
+                f ? f->getName() : "none", c ? c->getName() : "none",
+                haveConsole ? 1 : 0, haveConsole ? (unsigned)console.v_width : 0,
+                haveConsole ? (unsigned)console.v_height : 0);
+            if (f) f->release();
+            if (c) c->release();
+        }
         if (said == 0) {
             /* What the driver's own parser makes of the windows we hand it. */
             struct NativeAdrenoWindow parsed[8] = {};
@@ -315,9 +349,17 @@ giulia_adreno_services_start(void)
         return 0;
     }
     IOLog("AdrenoGiulia: adreno_v2=1: starting the ABI v2 services\n");
-    gGmuState = startGmuService() ? 1u : 0u;
-    gSmmuState = startSmmuService() ? 1u : 0u;
-    gGpuState = (gGmuState && gSmmuState && startGpuService()) ? 1u : 0u;
+    IOService *gmu = startGmuService();
+    IOService *smmu = startSmmuService();
+    gGmuState = gmu != NULL ? 1u : 0u;
+    gSmmuState = smmu != NULL ? 1u : 0u;
+    if (gmu != NULL && smmu != NULL) {
+        /* A hand-built service is not matched by serviceMatching() on this kernel. */
+        native_adreno_set_peer_services(gmu, smmu);
+        gGpuState = startGpuService() ? 1u : 0u;
+    } else {
+        gGpuState = 0;
+    }
     IOLog("AdrenoGiulia: GMU %s, SMMU %s\n", gGmuState ? "up" : "down", gSmmuState ? "up" : "down");
     {
         thread_t thread;
@@ -326,4 +368,29 @@ giulia_adreno_services_start(void)
         }
     }
     return gGpuState ? 1 : 0;
+}
+
+/* ---------------------------------------------------------------------------
+ * The IOKit service the personality table starts (iokit/KernelConfigTables.cpp).
+ * This kernel has neither IOPlatformDevice nor kext loading, so the board nodes
+ * are built by hand in this file and the services are started from here.
+ * ------------------------------------------------------------------------- */
+class AdrenoGiulia : public IOService {
+    OSDeclareDefaultStructors(AdrenoGiulia)
+public:
+    bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+};
+
+OSDefineMetaClassAndStructors(AdrenoGiulia, IOService)
+
+bool
+AdrenoGiulia::start(IOService *provider)
+{
+    if (!IOService::start(provider)) {
+        return false;
+    }
+    int started = giulia_adreno_services_start();
+    IOLog("AdrenoGiulia: service start=%d (adreno_v2 boot argument selects the ABI v2 stack)\n", started);
+    registerService();
+    return true;
 }

@@ -57,6 +57,11 @@ struct NativeAdrenoGpuWindow {
     volatile uint8_t *base;
     size_t bytes;
 };
+/* Board hook hand-off: this kernel does not match hand-started services, so
+ * the GMU and SMMU objects reach the GPU service through this door. */
+static IOService *gPeerGmu;
+static IOService *gPeerSmmu;
+
 class NativeAdrenoGpuService : public IOService {
     OSDeclareDefaultStructors(NativeAdrenoGpuService)
     OSSharedPtr<IOMemoryMap> maps_[2];
@@ -206,6 +211,7 @@ IOService *NativeAdrenoGpuService::probe(IOService *provider,SInt32 *score)
 }
 bool NativeAdrenoGpuService::start(IOService *provider)
 {
+    IOLog("NativeAdreno: GPU service start enter\n");
     if(!IOService::start(provider))return false;
     OSData *reg=OSDynamicCast(OSData,provider->getProperty("reg"));
     OSData *address=OSDynamicCast(OSData,provider->getProperty("#address-cells"));
@@ -254,6 +260,7 @@ bool NativeAdrenoGpuService::start(IOService *provider)
     OSDictionary *matching=IOService::serviceMatching("NativeAdrenoGmuService");
     IOService *gmu=matching?IOService::copyMatchingService(matching):nullptr;
     if(matching)matching->release();
+    if(!gmu && gPeerGmu) { gmu=gPeerGmu; gmu->retain(); }
     if(gmu) {
         NativeAdrenoGmuService *node=OSDynamicCast(NativeAdrenoGmuService,gmu);
         const unsigned published=node?static_cast<unsigned>(node->windowCount()):0;
@@ -285,6 +292,7 @@ bool NativeAdrenoGpuService::start(IOService *provider)
     OSDictionary *smmu_match=IOService::serviceMatching("NativeAdrenoSmmuService");
     IOService *smmu=smmu_match?IOService::copyMatchingService(smmu_match):nullptr;
     if(smmu_match)smmu_match->release();
+    if(!smmu && gPeerSmmu) { smmu=gPeerSmmu; smmu->retain(); }
     if(smmu) {
         OSNumber *cells=OSDynamicCast(OSNumber,smmu->getProperty("iommu-cells"));
         OSData *iommus=OSDynamicCast(OSData,provider->getProperty("iommus"));
@@ -643,4 +651,32 @@ static IOUserClient *createGpuClient(task_t owningTask,void *securityID,UInt32 t
     }
     client->setCore(core);
     return client;
+}
+
+/* Port glue: the GPU service class is local to this translation unit, so the
+ * board hook in AdrenoGiulia.cpp constructs it through this factory. */
+extern "C" void
+native_adreno_set_peer_services(IOService *gmu, IOService *smmu)
+{
+    if (gPeerGmu != gmu) {
+        if (gPeerGmu) gPeerGmu->release();
+        gPeerGmu = gmu;
+        if (gmu) gmu->retain();
+    }
+    if (gPeerSmmu != smmu) {
+        if (gPeerSmmu) gPeerSmmu->release();
+        gPeerSmmu = smmu;
+        if (smmu) smmu->retain();
+    }
+}
+
+extern "C" IOService *
+native_adreno_create_gpu_service(void)
+{
+    NativeAdrenoGpuService *service = new NativeAdrenoGpuService;
+    if (service != NULL && !service->init()) {
+        service->release();
+        return NULL;
+    }
+    return service;
 }
