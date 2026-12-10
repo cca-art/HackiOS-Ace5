@@ -24,6 +24,43 @@ struct display_mapping {
 };
 static display_mapping gDisplayMaps[8], gDisplayPanel;
 
+/*
+ * Asynchronous display blits, as UniXNU/meizu21 present them: a blit is submitted
+ * without waiting for it, and the frame it belongs to is waited for once, when the
+ * frame is presented, bounded by one refresh (their native_adreno_present_begin_frame
+ * waits at most 8333 us). gpu_disp_async=0 keeps the old one-blit-at-a-time path,
+ * which serialises every layer behind the GPU.
+ */
+static uint32_t gDisplayAsyncState = 0xffffffffu;
+static uint32_t gDisplayPendingFence;
+static uint32_t gDisplayLastFence;
+
+static bool displayAsync(void)
+{
+    if (gDisplayAsyncState == 0xffffffffu) {
+        int on = 0;
+        if (!PE_parse_boot_argn("gpu_disp_async", &on, sizeof(on))) {
+            on = 0;
+        }
+        gDisplayAsyncState = on ? 1u : 0u;
+    }
+    return gDisplayAsyncState != 0;
+}
+
+/* Waited for once per frame, before the frame is shown: the fence of every blit
+ * submitted for it, or the newest one when 0 is passed. Returns false on timeout. */
+extern "C" bool
+RedwoodGPUPresentSync(uint32_t fence, uint32_t timeoutUs)
+{
+    if (fence == 0) {
+        fence = gDisplayPendingFence;
+    }
+    if (fence == 0) {
+        return true;
+    }
+    return gpuWait(fence, timeoutUs ? timeoutUs : 8333);
+}
+
 static uint32_t displayPacket7(unsigned op, unsigned count)
 {
     return 0x70000000u | count | ((1u ^ __builtin_parity(count)) << 15) |
@@ -194,8 +231,14 @@ static bool displayBlit(MiniIOSurface *source, MiniIOSurface *target, uint8_t *p
         if (!fence) break;
         if (source) source->drawn = fence;
         if (target) target->drawn = fence;
-        if (!gpuWait(fence, 1000)) break;
-        if (target) redwood_gpu_to_memory(target->pixels(), (uint64_t)stride * height);
+        gDisplayPendingFence = fence;
+        gDisplayLastFence = fence;
+        if (displayAsync()) {
+            /* the frame's present waits for it (RedwoodGPUPresentSync): no wait here */
+        } else {
+            if (!gpuWait(fence, 1000)) break;
+            if (target) redwood_gpu_to_memory(target->pixels(), (uint64_t)stride * height);
+        }
         if (completed) *completed = fence;
         good = true;
     } while (false);

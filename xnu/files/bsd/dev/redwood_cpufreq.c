@@ -18,11 +18,14 @@
 #include <mach/mach_types.h>
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
+#include <mach/vm_param.h>
+#include <vm/memory_types.h>
 #include <sys/redwood_input.h>
 #include <sys/systm.h>
 #include <vm/vm_kern.h>
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int wimg);
 extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
 extern void loader_log_putc(char c);
 extern void redwood_tl(const char *format, ...) __printflike(1, 2);
@@ -54,7 +57,11 @@ tell(const char *format, ...)
 	}
 }
 
-#define EPSS_PHYS               0x18591000UL    /* three groups ("domains") of 0x1000: small cores, big, biggest */
+/* dt: qcom,cpufreq-hw at 0x17d91000 (four frequency domains of 0x1000: the POCO's was
+ * 0x18591000, and reading that here is an external abort that took the boot down with
+ * cpufreq=1). This phone groups its cores three ways -- the small ones, the big ones, the
+ * biggest -- which is the first three domains. */
+#define EPSS_PHYS               0x17d91000UL
 #define EPSS_DOMAIN_SIZE        0x1000UL
 #define EPSS_DOMAINS            3
 #define EPSS_FREQ_TABLE         0x100           /* a word per row: [31:30] clock source, [7:0] multiple of 19.2 MHz */
@@ -93,6 +100,17 @@ raise_domain(uint32_t domain, uint32_t cores)
 	vm_offset_t base;
 
 	base = ml_io_map(EPSS_PHYS + domain * EPSS_DOMAIN_SIZE, EPSS_DOMAIN_SIZE);
+	if (base == 0) {
+		/* ml_io_map serves only the regions the loader described in its device tree; the
+		 * frequency table's is not among them on this phone, and a read of 0 was a data
+		 * abort (cpufreq=1, 13 November). */
+		base = ml_io_map_unmappable(EPSS_PHYS + domain * EPSS_DOMAIN_SIZE, EPSS_DOMAIN_SIZE, VM_WIMG_WCOMB);
+	}
+	if (base == 0) {
+		printf("cpufreq: group %u: the frequency table at %#lx cannot be mapped\n", domain,
+		    (unsigned long)(EPSS_PHYS + domain * EPSS_DOMAIN_SIZE));
+		return;
+	}
 	for (uint32_t row = 0; row < EPSS_TABLE_ROWS; row++) {
 		uint32_t entry = *(volatile uint32_t *)(base + EPSS_FREQ_TABLE + 4 * row);
 		uint32_t khz = (entry >> 30) ? XO_KHZ * (entry & 0xff) : ALTERNATE_KHZ;

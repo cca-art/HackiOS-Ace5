@@ -244,7 +244,14 @@ static void
 need(struct block *b)
 {
 	if (b->base == 0) {
-		b->base = ml_io_map(b->phys, b->size);
+		/* ml_io_map serves the regions the loader described in the device tree; the sequencer's
+		 * (0x17a00000 on SM8650) is not among them and a read there was a data abort. This is
+		 * what the shared memory and the DSP's own memory are mapped with, and it works. */
+		b->base = ml_io_map_unmappable(b->phys, b->size, VM_WIMG_WCOMB);
+		printf("adsp: %u: %s at %#x: base %#x\n", step, b->name, b->phys, (uint64_t)b->base);
+		if (b->base == 0) {
+			printf("adsp: %u: %s cannot be mapped\n", step, b->name);
+		}
 	}
 }
 
@@ -286,7 +293,7 @@ put(struct block *b, const char *name, uint32_t offset, uint32_t value)
 
 /* ---- the shared memory (redwood_wifi.c, step 1) --------------------------------------------------- */
 
-#define SMEM_PHYS               0x80900000UL
+#define SMEM_PHYS               0x81d00000UL  /* dt: smem_region@81d00000 (2 MB) */
 #define SMEM_SIZE               0x00200000u
 #define SMEM_US                 0
 #define SMEM_ADSP               2               /* dt: qcom,remote-pid of qcom,smp2p-adsp and qcom,glink/adsp */
@@ -611,10 +618,12 @@ static struct block aoss = { "mailbox", 0x0c300000, 0x400 };
 #define IPCC_NOBODY             0xffffffffu
 #define IPCC_AOP                0u
 #define IPCC_LPASS              3u              /* dt: mboxes of qcom,smp2p-adsp and qcom,glink/adsp */
-#define IPCC_GLINK              0u
-#define IPCC_SMP2P              2u
+#define IPCC_GLINK              0u              /* dt: glink-edge mboxes = <ipcc 3 0> */
+#define IPCC_SMP2P              2u              /* dt: qcom,smp2p-adsp mboxes = <ipcc 3 2> */
+#define IPCC_BIT_GLINK          (1u << IPCC_GLINK)
+#define IPCC_BIT_SMP2P          (1u << IPCC_SMP2P)
 
-static struct block ipcc = { "ipcc", 0x00408000, 0x1000 };
+static struct block ipcc = { "ipcc", 0x00406000, 0x1000 };   /* dt: qcom,ipcc@406000 */
 
 static struct {
 	uint32_t glink, smp2p, said;
@@ -636,8 +645,8 @@ doorbells(void)
 			return;
 		}
 		wr(ipcc.base + IPCC_CLEAR, who);
-		doorbell.glink += (who & 0xffff) == IPCC_GLINK;
-		doorbell.smp2p += (who & 0xffff) == IPCC_SMP2P;
+		doorbell.glink += ((who & 0xffff) >> IPCC_GLINK) & 1u;
+		doorbell.smp2p += ((who & 0xffff) >> IPCC_SMP2P) & 1u;
 		if (doorbell.said < 24) {
 			uint64_t now = now_us() - doorbell.since;
 
@@ -782,7 +791,7 @@ out:
  * the list of its levels that the boot loader's command database keeps (cmd-db.c), the first
  * position at or above the level wanted.
  */
-#define CMD_DB_PHYS             0x80860000UL
+#define CMD_DB_PHYS             0x81c60000UL  /* dt: aop_cmd_db_region@81c60000 */
 #define CMD_DB_SIZE             0x20000UL
 
 struct cmd_db_slave {
@@ -804,16 +813,61 @@ struct cmd_db_entry {
 
 static const struct cmd_db_header *cmd_db;
 
-static struct block rsc = { "rsc", 0x18220000, 0x10000 };
+/* The sequencer the application processor may use is the apps RSC's drv-2: the running
+ * device tree's rsc@17a00000 has one child, drv@2 (qcom,drv-id = 2, qcom,tcs-offset = 0xd00),
+ * and Android's /proc/iomem maps only 17a20000-17a2ffff of it. Reading drv-0's window at
+ * 0x17a00000 is a data abort that resets the phone (seen twice). */
+static struct block rsc = { "rsc", 0x17a20000, 0x10000 };    /* dt: rsc@17a00000/drv@2 */
 #define RSC_TCS_BASE            0xd00
 #define RSC_IRQ_STATUS          (RSC_TCS_BASE + 0x04)   /* a bit per TCS: done */
 #define RSC_IRQ_CLEAR           (RSC_TCS_BASE + 0x08)
 #define RSC_TCS(n)              (RSC_TCS_BASE + 672 * (n))
-#define TCS_WAIT_FOR_DONE       0x10
-#define TCS_CONTROL             0x14
-#define TCS_STATUS              0x18                    /* not zero: idle */
-#define TCS_ENABLED             0x1c
-#define TCS_COMMAND(c)          (0x30 + 20 * (c))       /* message id, address, value, status */
+/*
+ * The registers inside a TCS moved between the sequencer's versions: Linux's
+ * drivers/soc/qcom/rpmh-rsc.c keeps two tables (rpmh_rsc_reg_offset_ver_2_7 and _ver_3_0) and
+ * picks one from the id register at the sequencer's base ([23:16] is the major version). Reading a
+ * version 3 TCS with the 2.7 offsets is what made the command status look like noise (0x6023e28f)
+ * and RPMh never say done.
+ */
+static struct {
+	uint32_t wait, control, status, enable, cmd, stride;
+} tcs = { 0x10, 0x14, 0x18, 0x1c, 0x30, 20 };
+static int rsc_layout_known;
+
+#define TCS_WAIT_FOR_DONE       (tcs.wait)
+#define TCS_CONTROL             (tcs.control)
+#define TCS_STATUS              (tcs.status)
+#define TCS_ENABLED             (tcs.enable)
+#define TCS_COMMAND(c)          (tcs.cmd + tcs.stride * (c))    /* message id, address, value, status */
+
+static void
+rsc_layout(void)
+{
+	uint32_t id, major, minor;
+
+	if (rsc_layout_known) {
+		return;
+	}
+	rsc_layout_known = 1;
+	if (rsc.base == 0) {
+		return;
+	}
+	id = rd(rsc.base + 0x0);
+	major = (id >> 16) & 0xff;
+	minor = (id >> 8) & 0xff;
+	if (major >= 3) {
+		tcs.wait = 0x20;
+		tcs.control = 0x24;
+		tcs.status = 0x28;
+		tcs.enable = 0x2c;
+		tcs.cmd = 0x34;
+		tcs.stride = 24;
+	}
+	printf("adsp: %u: the sequencer is version %u.%u: TCS control %#x, status %#x, enable %#x, commands %#x\n", step,
+	    major, minor, tcs.control, tcs.status, tcs.enable, tcs.cmd);
+	/* Linux's rpmh_rsc_probe(): let the active TCSes interrupt (TCS 0: RPMH_TCS, defined below) */
+	wr(rsc.base + RSC_TCS_BASE + 0x00, 1u);
+}
 #define TCS_ACTIVE_MODE         (1u << 16)
 #define TCS_TRIGGER             (1u << 24)
 #define MSGID_WRITE_WAITED      (8u | 1u << 8 | 1u << 16)       /* four bytes, an answer wanted, a write */
@@ -862,6 +916,20 @@ rail_position(const char *name, uint32_t level, uint32_t *address)
 				at += snprintf(levels + at, sizeof(levels) - (size_t)at, " %u", value);
 			}
 			printf("adsp: %u: RPMh has %s\n", step, levels);
+			if (level == 0xffffffffu) {
+				/* the highest index the database lists (UniXNU's qcom_rpmh_level_index) */
+				int highest = -1;
+
+				for (unsigned l = 0; l < entry[i].length / 2u && l < 16; l++) {
+					if ((data[2 * l] | data[2 * l + 1] << 8) != 0) {
+						highest = (int)l;
+					}
+				}
+				if (highest >= 0) {
+					*address = entry[i].address;
+				}
+				return highest;
+			}
 			for (unsigned l = 0; l < entry[i].length / 2u && l < 16; l++) {
 				if ((uint32_t)(data[2 * l] | data[2 * l + 1] << 8) >= level) {
 					*address = entry[i].address;
@@ -875,16 +943,67 @@ rail_position(const char *name, uint32_t level, uint32_t *address)
 	return -1;
 }
 
+/* adsp_cmddb=1: list every resource the boot loader's command database holds -- names, addresses,
+ * lengths -- so a vote the DSP needs can be found by name instead of guessed. Read only. */
+static void
+cmddb_list(void)
+{
+	char id[8];
+	const struct cmd_db_header *db;
+	unsigned shown = 0;
+
+	db = (const struct cmd_db_header *)ml_io_map_unmappable(CMD_DB_PHYS, CMD_DB_SIZE, VM_WIMG_WCOMB);
+	if (db == NULL) {
+		printf("adsp: the command database cannot be mapped\n");
+		return;
+	}
+	if (!(db->magic[0] == 0xdb && db->magic[1] == 0x30 && db->magic[2] == 0x03 && db->magic[3] == 0x0c)) {
+		printf("adsp: the command database is not there\n");
+		ml_io_unmap((vm_offset_t)db, CMD_DB_SIZE);
+		return;
+	}
+	for (unsigned sl = 0; sl < 8; sl++) {
+		const struct cmd_db_slave *slave = &db->slave[sl];
+		const struct cmd_db_entry *entry;
+
+		if (slave->id == 0 || slave->count > 512) {
+			continue;
+		}
+		entry = (const struct cmd_db_entry *)(db->data + slave->header_offset);
+		printf("adsp: cmd-db slave %u: %u resources\n", slave->id, slave->count);
+		for (unsigned i = 0; i < slave->count && shown < 400; i++, shown++) {
+			memcpy(id, entry[i].id, sizeof(id));
+			id[7] = 0;
+			printf("adsp:   %-8s addr %#x len %u\n", id, entry[i].address, entry[i].length);
+		}
+	}
+	ml_io_unmap((vm_offset_t)db, CMD_DB_SIZE);
+}
+
 /* The two rails at that level (Linux's proxy request), or given back (level 0). True: RPMh has said done. */
 static bool
 rails(uint32_t level)
 {
+	/* Linux's sm8550_adsp_resource lists exactly these two as proxy power domains. */
 	static const char *const names[2] = { "lcx.lvl", "lmx.lvl" };
-	uint32_t addresses[2] = { 0, 0 }, values[2] = { 0, 0 }, done = 0;
+	const unsigned rail_count = 2;
+	uint32_t skip = 0;
+
+	/* adsp_norails=1: do not ask the sequencer at all. Its registers abort when read from this
+	 * kernel (the APPS RSC may not be ours to touch), and the bootloader may have left the rails
+	 * where the DSP needs them. */
+	if (PE_parse_boot_argn("adsp_norails", &skip, sizeof(skip)) && skip != 0) {
+		printf("adsp: %u: the rails are not asked (adsp_norails=1): level %u left as it is\n", step, level);
+		return true;
+	}
+	uint32_t addresses[8] = { 0 }, values[8] = { 0 }, done = 0;
+	uint32_t enable = 0;
 	uint64_t began;
 
-	for (unsigned r = 0; r < 2; r++) {
-		int position = level == 0 ? 0 : rail_position(names[r], level, &addresses[r]);
+	for (unsigned r = 0; r < rail_count; r++) {
+		/* UniXNU's AdspProbe.cpp votes the highest index the command database lists
+		 * (qcom_rpmh_level_index(&resource, 0xffffffffu)), not a level picked by hand. */
+		int position = level == 0 ? 0 : rail_position(names[r], 0xffffffffu, &addresses[r]);
 
 		if (level == 0) {
 			rail_position(names[r], 0, &addresses[r]);
@@ -894,30 +1013,77 @@ rails(uint32_t level)
 			return false;
 		}
 		values[r] = (uint32_t)position;
+		enable |= 1u << r;
+	}
+	{
+		uint32_t show = 0;
+
+		if (PE_parse_boot_argn("adsp_show_rails", &show, sizeof(show)) && show != 0) {
+			static const char *const more[2] = { "cx.lvl", "mx.lvl" };
+			uint32_t other = 0;
+
+			for (unsigned i = 0; i < 2; i++) {
+				rail_position(more[i], 0, &other);
+			}
+		}
 	}
 	need(&rsc);
+	rsc_layout();
+	if (rsc.base == 0) {
+		printf("adsp: %u: the sequencer at %#x cannot be mapped: the rails are not asked\n", step, rsc.phys);
+		return false;
+	}
 	/* (the boot loader leaves the trigger set after its last request, done: idle is what the status says) */
+	{
+		uint32_t force = 0;
+
+		if (PE_parse_boot_argn("adsp_tcs_force", &force, sizeof(force)) && force != 0) {
+			printf("adsp: %u: TCS %u is taken as free (adsp_tcs_force=1): status %#x, control %#x\n", step, RPMH_TCS,
+			    rd(rsc.base + RSC_TCS(RPMH_TCS) + TCS_STATUS), rd(rsc.base + RSC_TCS(RPMH_TCS) + TCS_CONTROL));
+			goto ask;
+		}
+	}
 	if (rd(rsc.base + RSC_TCS(RPMH_TCS) + TCS_STATUS) == 0) {
 		printf("adsp: %u: TCS %u of the sequencer is busy (status %#x, control %#x): the rails are not asked\n", step, RPMH_TCS,
 		    rd(rsc.base + RSC_TCS(RPMH_TCS) + TCS_STATUS), rd(rsc.base + RSC_TCS(RPMH_TCS) + TCS_CONTROL));
 		return false;
 	}
+ask:
 	printf("adsp: %u: about to ask RPMh, through TCS %u, for lcx.lvl (%#x) = %u and lmx.lvl (%#x) = %u (level %u%s)\n", step,
 	    RPMH_TCS, addresses[0], values[0], addresses[1], values[1], level, level == 0 ? ": given back" : "");
 	snprintf(last_write, sizeof(last_write), "step %u asked RPMh for the audio DSP's rails at level %u", step, level);
 	hold();
 	wr(rsc.base + RSC_IRQ_CLEAR, 1u << RPMH_TCS);
-	for (unsigned r = 0; r < 2; r++) {
+	for (unsigned r = 0; r < rail_count; r++) {
 		wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_COMMAND(r), MSGID_WRITE_WAITED);
 		wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_COMMAND(r) + 4, addresses[r]);
 		wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_COMMAND(r) + 8, values[r]);
 	}
-	wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_WAIT_FOR_DONE, 3);
-	wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_ENABLED, 3);
+	wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_WAIT_FOR_DONE, enable);
+	wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_ENABLED, enable);
 	settle();
-	wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_CONTROL, rd(rsc.base + RSC_TCS(RPMH_TCS) + TCS_CONTROL) & ~TCS_TRIGGER);
-	wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_CONTROL, rd(rsc.base + RSC_TCS(RPMH_TCS) + TCS_CONTROL) | TCS_ACTIVE_MODE);
-	wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_CONTROL, rd(rsc.base + RSC_TCS(RPMH_TCS) + TCS_CONTROL) | TCS_TRIGGER);
+	{
+		/* Linux's __tcs_set_trigger(): clear the trigger, then the mode, each written and read
+		 * back until the register takes it, and then set the mode and the trigger. */
+		uint32_t control = rd(rsc.base + RSC_TCS(RPMH_TCS) + TCS_CONTROL);
+
+		control &= ~TCS_TRIGGER;
+		wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_CONTROL, control);
+		for (int i = 0; i < 100 && rd(rsc.base + RSC_TCS(RPMH_TCS) + TCS_CONTROL) != control; i++) {
+			sleep_us(10);
+		}
+		control &= ~TCS_ACTIVE_MODE;
+		wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_CONTROL, control);
+		for (int i = 0; i < 100 && rd(rsc.base + RSC_TCS(RPMH_TCS) + TCS_CONTROL) != control; i++) {
+			sleep_us(10);
+		}
+		control = TCS_ACTIVE_MODE;
+		wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_CONTROL, control);
+		for (int i = 0; i < 100 && rd(rsc.base + RSC_TCS(RPMH_TCS) + TCS_CONTROL) != control; i++) {
+			sleep_us(10);
+		}
+		wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_CONTROL, control | TCS_TRIGGER);
+	}
 	began = now_us();
 	while (now_us() - began < 100000) {
 		done = rd(rsc.base + RSC_IRQ_STATUS) & (1u << RPMH_TCS);
@@ -943,6 +1109,14 @@ step_survey(void)
 	struct smp2p words;
 	uint32_t size = 0;
 
+	{
+		uint32_t dump = 0;
+
+		if (PE_parse_boot_argn("adsp_cmddb", &dump, sizeof(dump)) && dump != 0) {
+			cmddb_list();           /* read only: a list of the resources a vote could name */
+			return false;           /* and nothing else is touched */
+		}
+	}
 	announce("read our partition with the audio DSP in the shared memory (0x80900000), and its items");
 	show_partition();
 	if (dsp_words(&words)) {
@@ -961,9 +1135,12 @@ step_survey(void)
 
 /* ---- step 2: the firmware -------------------------------------------------------------------------- */
 
-#define ADSP_MEMORY             0x86700000u     /* dt: reserved-memory adsp@86700000, memory-region of qcom,lpass@3700000 */
-#define ADSP_MEMORY_SIZE        0x04000000u
-#define PAS_ADSP                1               /* dt: qcom,pas-id */
+#define ADSP_DTB_MEMORY         0x9de80000u     /* dt: q6_adsp_dtb_region@9de80000, 0x80000 */
+#define ADSP_DTB_SIZE           0x80000u
+#define ADSP_MEMORY             0x9df00000u     /* dt: adspslpi_region@9df00000, 86.5 MB (was 0x86700000 / 64 MB) */
+#define ADSP_MEMORY_SIZE        0x05280000u
+#define PAS_ADSP                1
+#define PAS_ADSP_DTB            0x24            /* Linux sm8550_adsp_resource.dtb_pas_id */               /* dt: qcom,pas-id */
 
 
 /*
@@ -1030,11 +1207,146 @@ redwood_adsp_fw_free(const uint8_t *data, uint64_t size)
 	kfree_data(ours, size);
 }
 
+/*
+ * The firmware pack the loader left in RAM (boot-args adsp_fw_pa and adsp_fw_size): the small image
+ * cannot carry the audio DSP's 40 MB beside the userland (a ramdisk past about 48 MB does not boot),
+ * and the system image would take hours to rebuild, so the pack rides in the payload and the loader
+ * copies it behind the ramdisk. Its format, from tools/ace5/mk-fwpack.py:
+ *
+ *   0x00 "ADSPFW01", u32 count, u32 reserved
+ *   0x10 count x { char name[16]; u32 offset; u32 size; }, the data behind them.
+ */
+#define FWPACK_MAGIC    "ADSPFW01"
+#define FWPACK_ENTRIES  64
+
+struct fwpack_entry {
+	char name[16];
+	uint32_t offset, size;
+};
+
+static struct {
+	uint64_t pa;            /* where the loader put the pack */
+	uint64_t size;
+	uint32_t count;
+} fwpack_state;
+static int fwpack_tried;
+
+/* map [pa, pa+size) of the pack, or NULL */
+static const uint8_t *
+fwpack_map(uint64_t offset, uint64_t size)
+{
+	vm_offset_t base;
+
+	if (offset + size > fwpack_state.size) {
+		return NULL;
+	}
+	base = ml_io_map_unmappable((vm_offset_t)(fwpack_state.pa + offset), (vm_size_t)size, VM_WIMG_WCOMB);
+	if (base == 0) {
+		printf("adsp: the firmware pack: %u bytes at %#x cannot be mapped\n", size, fwpack_state.pa + offset);
+		return NULL;
+	}
+	return (const uint8_t *)base;
+}
+
+/* read the pack's header once: where it is, how many files, and whether it is one */
+static bool
+fwpack_open(void)
+{
+	uint64_t pa = 0, bytes = 0;
+	const uint8_t *head;
+	uint32_t count;
+
+	if (fwpack_tried) {
+		return fwpack_state.count != 0;
+	}
+	fwpack_tried = 1;
+	if (!PE_parse_boot_argn("adsp_fw_pa", &pa, sizeof(pa)) || pa == 0 ||
+	    !PE_parse_boot_argn("adsp_fw_size", &bytes, sizeof(bytes)) || bytes < 16) {
+		return false;
+	}
+	fwpack_state.pa = pa;
+	fwpack_state.size = bytes;
+	head = fwpack_map(0, 4096);
+	if (head == NULL) {
+		return false;
+	}
+	if (memcmp(head, FWPACK_MAGIC, 8) != 0) {
+		printf("adsp: the firmware pack at %#x has no magic\n", pa);
+		return false;
+	}
+	memcpy(&count, head + 8, sizeof(count));
+	ml_io_unmap((vm_offset_t)head, 4096);
+	if (count == 0 || count > FWPACK_ENTRIES) {
+		printf("adsp: the firmware pack at %#x says %u files\n", pa, count);
+		return false;
+	}
+	fwpack_state.count = count;
+	printf("adsp: the firmware pack at %#x: %u bytes, %u files\n", pa, bytes, count);
+	return true;
+}
+
+/* the file NAME in the pack, or NULL */
+static const uint8_t *
+fwpack_file(const char *name, uint64_t *size)
+{
+	const uint8_t *head;
+	struct fwpack_entry entry;
+
+	if (!fwpack_open()) {
+		return NULL;
+	}
+	head = fwpack_map(0, 4096);
+	if (head == NULL) {
+		return NULL;
+	}
+	for (uint32_t i = 0; i < fwpack_state.count; i++) {
+		memcpy(&entry, head + 16 + i * sizeof(entry), sizeof(entry));
+		if (strncmp(entry.name, name, sizeof(entry.name)) != 0) {
+			continue;
+		}
+		ml_io_unmap((vm_offset_t)head, 4096);
+		if ((uint64_t)entry.offset + entry.size > fwpack_state.size) {
+			return NULL;
+		}
+		{
+			const uint8_t *data = fwpack_map(entry.offset, ((uint64_t)entry.size + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1));
+
+			if (data != NULL) {
+				*size = entry.size;
+			}
+			return data;
+		}
+	}
+	{
+		/* say what it does hold: a name that does not match, or a map that failed, look alike */
+		char first[4][17];
+		unsigned shown = 0;
+
+		for (uint32_t i = 0; i < fwpack_state.count && shown < 4; i++, shown++) {
+			memcpy(&entry, head + 16 + i * sizeof(entry), sizeof(entry));
+			memcpy(first[i], entry.name, 16);
+			first[i][16] = 0;
+		}
+		printf("adsp: the pack has no %s (of %u): %s %s %s %s\n", name, fwpack_state.count,
+		    shown > 0 ? first[0] : "-", shown > 1 ? first[1] : "-", shown > 2 ? first[2] : "-",
+		    shown > 3 ? first[3] : "-");
+	}
+	ml_io_unmap((vm_offset_t)head, 4096);
+	return NULL;
+}
+
 /* A file of fw/ in the small image (ADSP=1 userland/build.sh puts fw-audio/ there), else of /fw on the root (above). */
 extern const uint8_t *redwood_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);
 static const uint8_t *
 image_file(const char *name, uint64_t *size)
 {
+	{
+		const uint8_t *data = fwpack_file(name, size);   /* the pack the loader left in RAM */
+
+		if (data != NULL) {
+			return data;
+		}
+	}
 	{
 		const uint8_t *data = redwood_image_file("fw", name, size, NULL);  /* (redwood_image.c) */
 
@@ -1057,7 +1369,7 @@ image_file(const char *name, uint64_t *size)
 
 
 #define MDT_HASH(flags)         (((flags) >> 24 & 7) == 2)
-#define MAX_SEGMENTS            48
+#define MAX_SEGMENTS            64              /* SM8650's adsp.mdt names 57 (the POCO's, 48 or fewer) */
 
 struct elf_segment {
 	uint32_t type, offset, vaddr, paddr, file_size, memory_size, flags, align;
@@ -1222,7 +1534,10 @@ scm(const char *what, uint64_t function, uint64_t arguments, uint64_t first, uin
 	printf("adsp: %u: about to ask TrustZone %s: smc %#llx, arguments %#llx, %#llx, %#llx\n", step, what, function, first,
 	    second, third);
 	snprintf(last_write, sizeof(last_write), "step %u asked TrustZone %#llx(%#llx, %#llx)", step, function, first, second);
-	for (int i = 0; i < 100; i++) {
+	/* The secure side says "interrupted" while it is not ready (the image check and the start
+	 * both take milliseconds): retry for about a second, not 100 times back to back (184 ms). */
+#define SCM_RETRIES     500
+	for (int i = 0; i < SCM_RETRIES; i++) {
 		register uint64_t x0 __asm__("x0") = i == 0 ? function : SCM_INTERRUPTED;
 		register uint64_t x1 __asm__("x1") = arguments;
 		register uint64_t x2 __asm__("x2") = first;
@@ -1235,6 +1550,9 @@ scm(const char *what, uint64_t function, uint64_t arguments, uint64_t first, uin
 		__asm__ volatile ("smc #0" : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3), "+r" (x4), "+r" (x5), "+r" (x6),
 		    "+r" (x7) : : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
 		session = x6;
+		if (x0 == SCM_INTERRUPTED && i + 1 < SCM_RETRIES) {
+			sleep_ms(2);
+		}
 		if (x0 != SCM_INTERRUPTED) {
 			printf("adsp: %u: TrustZone returns %d, answer %#llx\n", step, (int32_t)x0, x1);
 			*answer = x1;
@@ -1281,7 +1599,7 @@ dsp_listen(const struct smp2p *theirs)
 		    step, theirs->flags, smp2p_restart_acked);
 		smem_poke(our_item + SMP2P_AT_FLAGS, (ours.flags & ~SMP2P_RESTART_ACK) | (smp2p_restart_acked ? SMP2P_RESTART_ACK : 0));
 		settle();
-		wr(ipcc.base + IPCC_SEND, IPCC_LPASS << 16 | IPCC_SMP2P);
+		wr(ipcc.base + IPCC_SEND, IPCC_LPASS << 16 | IPCC_BIT_SMP2P);
 	}
 }
 
@@ -1319,7 +1637,7 @@ dsp_ask_to_stop(uint32_t bound_ms)
 	snprintf(last_write, sizeof(last_write), "step %u asked the audio DSP to stop", step);
 	smem_poke(value_at, ours.entry[entry].value | DSP_STOP);
 	settle();
-	wr(ipcc.base + IPCC_SEND, IPCC_LPASS << 16 | IPCC_SMP2P);
+	wr(ipcc.base + IPCC_SEND, IPCC_LPASS << 16 | IPCC_BIT_SMP2P);
 	asked = now = now_us();
 	while (now - asked < bound_ms * 1000ull) {
 		if (dsp_words(&theirs) && (dsp_state(&theirs) & (DSP_STOP_ACK | DSP_FATAL))) {
@@ -1334,7 +1652,7 @@ dsp_ask_to_stop(uint32_t bound_ms)
 	    (now - asked) % 1000, state);
 	smem_poke(value_at, ours.entry[entry].value & ~DSP_STOP);
 	settle();
-	wr(ipcc.base + IPCC_SEND, IPCC_LPASS << 16 | IPCC_SMP2P);
+	wr(ipcc.base + IPCC_SEND, IPCC_LPASS << 16 | IPCC_BIT_SMP2P);
 	return (state & DSP_STOP_ACK) != 0;
 }
 
@@ -1360,7 +1678,7 @@ dsp_shutdown(const char *why)
 	}
 	printf("adsp: %u: THE AUDIO DSP IS SHUT DOWN\n", step);
 	need(&ipcc);
-	wr(ipcc.base + IPCC_DISABLE, IPCC_LPASS << 16 | IPCC_SMP2P);
+	wr(ipcc.base + IPCC_DISABLE, IPCC_LPASS << 16 | IPCC_BIT_SMP2P);
 	doorbells();
 	dsp_started = false;
 	mailbox_send("{class: image, res: load_state, name: adsp, val: off}");
@@ -1399,6 +1717,18 @@ step_header(void)
 		printf("adsp: %u: the DSP has left nothing in the shared memory: it has not run since the phone was started\n", step);
 	}
 
+	{
+		uint32_t early = 0;
+
+		if (PE_parse_boot_argn("adsp_swap", &early, sizeof(early)) && early != 0) {
+			uint64_t answer_early = ~0ull;
+
+			result = scm("where the image will be, early", SCM_PAS_MEM_SETUP, SCM_THREE_VALUES, PAS_ADSP,
+			    ADSP_MEMORY, image.size, &answer_early);
+			printf("adsp: %u: the memory is told first (adsp_swap=1): %d, answer %#llx\n", step, result,
+			    answer_early);
+		}
+	}
 	announce("hand the image's header to TrustZone to check its signature (image 1), in a page of ours");
 	if (kmem_alloc(kernel_map, &page, PAGE_SIZE, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 		printf("adsp: %u: no memory\n", step);
@@ -1417,6 +1747,9 @@ step_header(void)
 	printf("adsp: %u: TRUSTZONE ACCEPTS THE AUDIO DSP'S SIGNATURE FROM THIS KERNEL\n", step);
 
 	announce("tell TrustZone where the image will be");
+	/* Linux's qcom_scm_pas_prepare_and_auth_reset does the memory setup before the image's
+	 * header; adsp_swap=1 does the same here, for a TrustZone that minds the order (SM8650's may:
+	 * the image check then the start both answered "interrupted"). */
 	result = scm("where the image will be", SCM_PAS_MEM_SETUP, SCM_THREE_VALUES, PAS_ADSP, ADSP_MEMORY, image.size, &answer);
 	if (result != 0 || answer != 0) {
 		printf("adsp: %u: TRUSTZONE DOES NOT TAKE THE PLACE: the call returns %d, its answer is %#llx\n", step, result, answer);
@@ -1430,6 +1763,12 @@ step_header(void)
 
 static bool image_written;
 
+static uint8_t
+segment_byte(unsigned s, uint32_t at)
+{
+	return at < image.segment[s].file_size ? image.segment[s].file[at] : 0;
+}
+
 static uint64_t
 segment_word(unsigned s, uint32_t at)
 {
@@ -1439,6 +1778,127 @@ segment_word(unsigned s, uint32_t at)
 		word |= (uint64_t)image.segment[s].file[at + b] << (8 * b);
 	}
 	return word;
+}
+
+/*
+ * The audio DSP's own device tree: adsp_dtb.mdt names one PT_LOAD segment whose physical address
+ * is the reserved region 0x9de80000 (56884 bytes of adsp_dtb.b01). Linux's qcom_q6v5_pas loads it
+ * beside the image; a DSP let out of reset without it stays silent (no GLINK, no SMP2P -- what was
+ * seen), because it does not know its peripherals.
+ */
+static uint64_t dtb_span;               /* the extent of the device tree's segments (QcomMdt's qcom_mdt_span) */
+
+/* The device tree itself is written by the loader: 0x9de80000 is no-map, and a write there from
+ * the kernel is an external abort that powers the phone off (seen three times). What the kernel
+ * needs is only the extent of its segments, which PAS_MEM_SETUP is given. */
+static void
+adsp_dtb_measure(void)
+{
+	const uint8_t *mdt;
+	uint64_t size = 0, lo = ~0ull, hi = 0;
+	uint16_t phnum, phentsize;
+	uint32_t phoff;
+
+	mdt = image_file("adsp_dtb.mdt", &size);
+	if (mdt == NULL || size < 52 || memcmp(mdt, "\177ELF\1", 5) != 0) {
+		printf("adsp: %u: no adsp_dtb.mdt beside the image: the DSP starts without its device tree\n", step);
+		return;
+	}
+	phoff = mdt[0x1c] | mdt[0x1d] << 8 | mdt[0x1e] << 16 | mdt[0x1f] << 24;
+	phentsize = (uint16_t)(mdt[0x2a] | mdt[0x2b] << 8);
+	phnum = (uint16_t)(mdt[0x2c] | mdt[0x2d] << 8);
+	if (phnum == 0 || phnum > 64 || phentsize < 32 || (uint64_t)phoff + (uint64_t)phentsize * phnum > size) {
+		return;
+	}
+	for (uint16_t i = 0; i < phnum; i++) {
+		const uint8_t *ph = mdt + phoff + (uint64_t)phentsize * i;
+		uint32_t type = ph[0] | ph[1] << 8 | ph[2] << 16 | ph[3] << 24;
+		uint32_t paddr = ph[12] | ph[13] << 8 | ph[14] << 16 | ph[15] << 24;
+		uint32_t memsz = ph[20] | ph[21] << 8 | ph[22] << 16 | ph[23] << 24;
+
+		if (type != 1 || memsz == 0) {
+			continue;
+		}
+		if (paddr < lo) {
+			lo = paddr;
+		}
+		if ((uint64_t)paddr + memsz > hi) {
+			hi = (uint64_t)paddr + memsz;
+		}
+	}
+	if (hi > lo) {
+		dtb_span = hi - lo;
+	}
+	printf("adsp: %u: the DSP's device tree is %#llx bytes at %#x (placed there by the loader)\n", step, dtb_span,
+	    ADSP_DTB_MEMORY);
+}
+
+/*
+ * The device tree has its own PAS context: Linux's qcom_pas_start() authenticates it (pas_id
+ * 0x24) before the image itself, and only then releases the DSP's reset. Writing the bytes alone
+ * leaves the region unauthorized, and the DSP does not find its device tree.
+ */
+static bool
+dtb_authenticated;
+
+static bool
+adsp_dtb_prepare(void)
+{
+	const uint8_t *mdt;
+	uint64_t size = 0, answer = ~0ull;
+	vm_offset_t page = 0;
+	int32_t result;
+
+	mdt = image_file("adsp_dtb.mdt", &size);
+	if (mdt == NULL || size < 52) {
+		printf("adsp: %u: no adsp_dtb.mdt to authenticate\n", step);
+		return false;
+	}
+	/* The order is UniXNU's AdspProbe.cpp authenticateHeader(): the header first, then the place.
+	 * The other way round TrustZone answers "no metadata for this image" (-3145798). */
+	adsp_dtb_measure();
+	announce("hand the DSP's device tree header to TrustZone (its own image, 0x24)");
+	if (kmem_alloc(kernel_map, &page, PAGE_SIZE, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+		printf("adsp: %u: no memory for the device tree's header\n", step);
+		return false;
+	}
+	memcpy((void *)page, mdt, size);
+	for (vm_offset_t line = page; line < page + PAGE_SIZE; line += 64) {
+		__asm__ volatile ("dc civac, %0" : : "r" (line));
+	}
+	settle();
+	result = scm("to take the DSP's device tree header", SCM_PAS_INIT_IMAGE, SCM_VALUE_AND_BUFFER, PAS_ADSP_DTB,
+	    kvtophys(page), 0, &answer);
+	kmem_free(kernel_map, page, PAGE_SIZE);
+	if (result != 0 || answer != 0) {
+		printf("adsp: %u: TRUSTZONE DOES NOT TAKE THE DEVICE TREE'S HEADER: %d, %#llx\n", step, result, answer);
+		return false;
+	}
+	result = scm("where the DSP's device tree will be", SCM_PAS_MEM_SETUP, SCM_THREE_VALUES, PAS_ADSP_DTB,
+	    ADSP_DTB_MEMORY, ADSP_DTB_SIZE, &answer);   /* the region, not the span: the span is refused */
+	if (result != 0 || answer != 0) {
+		printf("adsp: %u: TRUSTZONE DOES NOT TAKE THE DEVICE TREE'S PLACE: %d, %#llx\n", step, result, answer);
+		return false;
+	}
+	return true;
+}
+
+/* Called after the segments are written: the region is the AP's until this call. */
+static bool
+adsp_dtb_start(void)
+{
+	uint64_t answer = ~0ull;
+	int32_t result;
+
+	result = scm("to authenticate the DSP's device tree and let it out of reset", SCM_PAS_AUTH_AND_RESET,
+	    SCM_ONE_VALUE, PAS_ADSP_DTB, 0, 0, &answer);
+	if (result != 0 || answer != 0) {
+		printf("adsp: %u: TRUSTZONE DOES NOT START THE DEVICE TREE: %d, %#llx\n", step, result, answer);
+		return false;
+	}
+	printf("adsp: %u: TRUSTZONE HAS AUTHENTICATED THE DSP'S DEVICE TREE\n", step);
+	dtb_authenticated = true;
+	return true;
 }
 
 static bool
@@ -1455,25 +1915,30 @@ step_image(void)
 	dsp_memory = (volatile uint64_t *)ml_io_map_unmappable(ADSP_MEMORY, ADSP_MEMORY_SIZE, VM_WIMG_WCOMB);
 	snprintf(last_write, sizeof(last_write), "step %u wrote the image at %#x", step, ADSP_MEMORY);
 	for (unsigned s = 0; s < image.segments; s++) {
-		volatile uint64_t *to = dsp_memory + image.segment[s].at / 8;
+		/* The addresses are not always a multiple of eight (SM8650 has a 20-byte and an 82-byte
+		 * segment): the whole words go in eight bytes at a time, the tail byte by byte. */
+		volatile uint8_t *bytes = (volatile uint8_t *)dsp_memory + image.segment[s].at;
+		uint32_t whole = image.segment[s].memory_size & ~7u;
 
-		if ((image.segment[s].at | image.segment[s].memory_size) & 7) {
-			printf("adsp: %u: a segment that does not begin and end at a multiple of eight bytes: not written\n", step);
-			ml_io_unmap((vm_offset_t)dsp_memory, ADSP_MEMORY_SIZE);
-			return false;
+		for (uint32_t i = 0; i < whole; i += 8) {
+			*(volatile uint64_t *)(bytes + i) = segment_word(s, i);
 		}
-		for (uint32_t i = 0; i < image.segment[s].memory_size; i += 8) {
-			to[i / 8] = segment_word(s, i);
+		for (uint32_t i = whole; i < image.segment[s].memory_size; i++) {
+			bytes[i] = segment_byte(s, i);
 		}
 		written += image.segment[s].file_size;
 		cleared += image.segment[s].memory_size - image.segment[s].file_size;
 	}
 	settle();
 	for (unsigned s = 0; s < image.segments; s++) {
-		volatile uint64_t *from = dsp_memory + image.segment[s].at / 8;
+		volatile uint8_t *bytes = (volatile uint8_t *)dsp_memory + image.segment[s].at;
+		uint32_t whole = image.segment[s].memory_size & ~7u;
 
-		for (uint32_t i = 0; i < image.segment[s].memory_size; i += 8) {
-			wrong += from[i / 8] != segment_word(s, i);
+		for (uint32_t i = 0; i < whole; i += 8) {
+			wrong += *(volatile uint64_t *)(bytes + i) != segment_word(s, i);
+		}
+		for (uint32_t i = whole; i < image.segment[s].memory_size; i++) {
+			wrong += bytes[i] != segment_byte(s, i);
 		}
 	}
 	printf("adsp: %u: %u segments, %llu bytes written and %llu cleared; read back, %llu words of eight bytes differ\n", step,
@@ -1481,6 +1946,12 @@ step_image(void)
 	settle();
 	ml_io_unmap((vm_offset_t)dsp_memory, ADSP_MEMORY_SIZE);
 	image_written = wrong == 0;
+	/* The order matters (UniXNU's AdspProbe.cpp): the header and the place first, which hands the
+	 * region to us; then the segments; then the start. Writing before the place is an external
+	 * abort: the region is no-map and the XPU has not given it to the AP yet. */
+	if (adsp_dtb_prepare()) {
+		adsp_dtb_start();               /* (the segments are already there, written by the loader) */
+	}
 	image_forget();                         /* (it is in the DSP's memory now: what was read of the root, given back) */
 	return image_written;
 }
@@ -1604,7 +2075,7 @@ step_our_item(void)
 	settle();
 	smp2p_agreed = smp2p_restart_acks = smp2p_restart_acked = false;
 	need(&ipcc);
-	wr(ipcc.base + IPCC_SEND, IPCC_LPASS << 16 | IPCC_SMP2P);
+	wr(ipcc.base + IPCC_SEND, IPCC_LPASS << 16 | IPCC_BIT_SMP2P);
 	if (!smem_peek(our_item, &ours, sizeof(ours)) || ours.magic != SMP2P_MAGIC || smp2p_entry(&ours, OUR_ENTRY_STOP) < 0) {
 		printf("adsp: %u: OUR ITEM DOES NOT READ BACK AS WRITTEN\n", step);
 		return false;
@@ -1646,8 +2117,10 @@ step_start(void)
 	for (unsigned i = 0; i < 8 && (rang = rd(ipcc.base + IPCC_RECEIVED)) != IPCC_NOBODY && rang >> 16 == IPCC_LPASS; i++) {
 		put(&ipcc, "heard", IPCC_CLEAR, rang);
 	}
-	put(&ipcc, "listened for", IPCC_ENABLE, IPCC_LPASS << 16 | IPCC_SMP2P);
-	put(&ipcc, "listened for", IPCC_ENABLE, IPCC_LPASS << 16 | IPCC_GLINK);
+	/* One write: the second would clear the first (it did, and the DSP's "ready" then never
+	 * came). Both the GLINK signal (0) and the SMP2P signal (2) are listened for, as the device
+	 * tree's two mboxes to the LPASS say. */
+	put(&ipcc, "listened for", IPCC_ENABLE, IPCC_LPASS << 16 | IPCC_BIT_GLINK | IPCC_BIT_SMP2P);
 	bzero(&doorbell, sizeof(doorbell));
 	lck_mtx_lock(&dsp_lock);
 	if (!rails(384)) {
@@ -1939,7 +2412,7 @@ glink_put(const void *first, uint32_t first_length, const void *second, uint32_t
 	settle();
 	smem_poke(glink.descriptor + GLINK_OUR_HEAD, (head + padded) % glink.ours_size);
 	settle();
-	wr(ipcc.base + IPCC_SEND, IPCC_LPASS << 16 | IPCC_GLINK);
+	wr(ipcc.base + IPCC_SEND, IPCC_LPASS << 16 | IPCC_BIT_GLINK);
 	glink.said++;
 	return true;
 }
@@ -2170,7 +2643,7 @@ glink_pump(void)
 		}
 		case GLINK_READ_NOTIFY:
 			glink_advance(length);
-			wr(ipcc.base + IPCC_SEND, IPCC_LPASS << 16 | IPCC_GLINK);
+			wr(ipcc.base + IPCC_SEND, IPCC_LPASS << 16 | IPCC_BIT_GLINK);
 			break;
 		case GLINK_CLOSE:
 			glink_advance(length);

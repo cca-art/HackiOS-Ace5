@@ -14,6 +14,7 @@
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOKitKeys.h>
 #include <IOKit/IOService.h>
+#include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <libkern/c++/OSData.h>
@@ -22,12 +23,16 @@
 #include <libkern/c++/OSArray.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSString.h>
+#include <vm/pmap.h>
 #include <libkern/c++/OSSymbol.h>
 #include <libkern/c++/OSCollectionIterator.h>
 #include <kern/thread_call.h>
 #include <kern/thread.h>
 #include <kern/clock.h>
 #include <pexpert/pexpert.h>
+#include <vm/memory_types.h>
+extern "C" vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int wimg);
+extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 #include <sys/systm.h>
 #include <sys/proc.h>
 
@@ -41,6 +46,68 @@ extern struct vc_info vinfo;            /* the boot framebuffer, as the text con
 #include "MiniIOSurface.h"
 
 extern "C" void redwood_tl(const char * format, ...) __printflike(1, 2);
+
+/*
+ * Brightness. This panel's backlight is a DSI DCS command ("bl_ctrl_dcs": the display driver IC
+ * takes 0x51 over the link), and the port has no DSI driver - the boot loader owns that link. So
+ * brightness is applied here instead, scaling the pixels as they are copied to the screen. The
+ * panel's own peak stays whatever the boot loader set.
+ */
+static uint32_t gBrightnessPercent = 100;
+
+/*
+ * The framebuffer user client's selectors are recorded in the page the loader shares with the
+ * kernel (battery_shared_pa), because the kernel log is a ring that has wrapped long before it can
+ * be read: this is how the brightness selector is found - drag the slider, then dump the page.
+ */
+#define FB_RECORD_OFFSET 0xe00
+struct fb_record {
+	uint32_t magic;
+	uint32_t count;
+	uint32_t selector[16];
+	uint32_t in0[16];
+	uint32_t in1[16];
+};
+static vm_offset_t gFBRecordPage;
+
+static void
+fb_shared_record(uint32_t selector, uint64_t in0, uint64_t in1)
+{
+	struct fb_record *record;
+
+	if (gFBRecordPage == 0) {
+		uint64_t pa = 0;
+
+		if (PE_parse_boot_argn("battery_shared_pa", &pa, sizeof(pa)) && pa != 0) {
+			/* the page is ordinary RAM handed over by the loader, so a cached mapping is
+			 * what the other drivers use for it */
+			gFBRecordPage = ml_io_map((vm_offset_t) (pa & ~0xfffull), 0x1000);
+		}
+	}
+	if (gFBRecordPage == 0) {
+		return;
+	}
+	record = (struct fb_record *) (gFBRecordPage + FB_RECORD_OFFSET);
+	if (record->magic != 0x4c534246u) {
+		bzero(record, sizeof(*record));
+		record->magic = 0x4c534246u;
+	}
+	if (record->count < 16) {
+		record->selector[record->count] = selector;
+		record->in0[record->count] = (uint32_t) in0;
+		record->in1[record->count] = (uint32_t) in1;
+	}
+	record->count++;
+}
+static uint8_t gBrightnessTable[256];
+
+static void
+brightnessTableBuild(void)
+{
+	for (unsigned i = 0; i < 256; i++) {
+		gBrightnessTable[i] = (uint8_t) ((i * gBrightnessPercent) / 100);
+	}
+}
 
 /* IOConnectCallMethod selectors of the framebuffer user client (iOS 16.5) */
 enum {
@@ -84,7 +151,25 @@ enum {
 #define FRAME_TIMES             64                      /* milliseconds told apart between two frames */
 #define FRAME_PAUSE             90                      /* from so many on, nothing was moving: not a slow frame */
 #define SWAP_GPU_MS             500                     /* a frame the GPU has not drawn by then is shown as it is */
-#define SWAP_HELD_MS            700                     /* a swap that cannot be taken by then is not shown at all */
+#define SWAP_HELD_MS            700
+
+/*
+ * fb_beam: write a frame's rows behind the panel's scan instead of whenever the beat
+ * comes. The panel reads the very memory this driver writes, so a frame written across
+ * the line being read came out torn: bands with doubled icons and text wherever something
+ * moved. Each thread's share of the rows now waits for the scan to have passed it, and is
+ * written behind the line being read, in time for the next scan to read the whole frame.
+ * The line comes from the display interface's own counter (Linux's dpu_hw_intf.c); reads only.
+ */
+#define DPU_SM8650_INTF1        0x0ae36000UL            /* our DT's mdss_dsi0 mdp_intf_base */
+#define INTF_TIMING_ENGINE_EN   0x000
+#define INTF_FRAME_COUNT        0x0ac
+#define INTF_LINE_COUNT         0x0b0                   /* the line the interface is scanning */
+#define BEAM_PROBE_DELAY_MS     60000                   /* the log of the first minute does not come back */
+#define DPU_DISPCC_BASE         0x0af00000UL            /* dt: clock-controller@af00000 */
+#define DISPCC_MDSS_AHB_CBCR    0x1050                  /* the display block's registers' own bus clock */
+#define CBCR_ENABLE             (1u << 0)
+#define CBCR_OFF                (1u << 31)                     /* a swap that cannot be taken by then is not shown at all */
 
 #define FOURCC(a, b, c, d) ((uint32_t)(a) << 24 | (uint32_t)(b) << 16 | (uint32_t)(c) << 8 | (uint32_t)(d))
 
@@ -159,6 +244,158 @@ extern "C" bool RedwoodGPUDisplay(MiniIOSurface *, const int32_t *, const int32_
     uint8_t *, uint32_t, uint32_t, uint32_t, bool);
 static TUNABLE(uint32_t, gRefreshHz, "fb_hz", kFBRefreshHz);
 static TUNABLE(uint32_t, gOnTheBeat, "fb_beat", 1);
+static TUNABLE(uint32_t, gBeam, "fb_beam", 1);
+
+/*
+ * The panel's backlight is a DSI DCS command (0x51): no register this port can write.
+ * The boot loader leaves the link running in video mode; a command engine transfer is
+ * still worth trying (the controller sends it in the blanking interval). bl=<0-255>
+ * sends one, once, at start: a test.
+ *
+ * Registers are the DSI 6G controller's (Linux's dsi.xml.h, +4 for the 6G shift):
+ * CMD_DMA_CTRL 0x38, DMA_BASE 0x44, DMA_LEN 0x48, TRIG_DMA 0x8c, CLK_CTRL 0x118.
+ */
+#define DSI_CTRL_PHYS       0x0ae94000UL
+#define DSI_6G_SHIFT        4
+#define DSI_CMD_DMA_CTRL    0x38
+#define DSI_DMA_BASE        0x44
+#define DSI_DMA_LEN         0x48
+#define DSI_TRIG_DMA        0x8c
+#define DSI_CLK_CTRL        0x118
+#define DSI_CTRL            0x00
+
+static TUNABLE(uint32_t, gBacklight, "bl", 0);   /* 0: the panel is left alone */
+
+extern "C" uint64_t kvtophys(vm_offset_t);
+
+/*
+ * fb_scan: which DPU register holds the address the panel scans?
+ *
+ * The device tree gives the display controller and its pipes
+ * (qcom,mdss_mdp@ae00000; qcom,sde-sspp-off = <0x5000 0x7000 0x9000 0xb000
+ * 0x25000 ... 0x2f000>, qcom,sde-sspp-src-size = 0x344). Rather than trust a
+ * register offset from another kernel, this reads every pipe's block while the
+ * panel scans our framebuffer and reports the words that hold that framebuffer's
+ * address: those are the scanout address registers to bounce between buffers.
+ */
+#define DPU_MDP_BASE        0x0ae00000UL
+#define DPU_MDP_SIZE        0x40000
+#define DPU_SSPP_SRC_SIZE   0x344
+
+static TUNABLE(uint32_t, gScanLayers, "fb_scan", 0);
+
+static void
+scanLayerAddress(uint8_t * panel)
+{
+	vm_offset_t mdp;
+	uint64_t physical;
+	static const uint32_t pipes[] = { 0x5000, 0x7000, 0x9000, 0xb000,
+	    0x25000, 0x27000, 0x29000, 0x2b000, 0x2d000, 0x2f000 };
+
+	/*
+	 * The display block's registers cannot be read until its own bus clock runs; the
+	 * loader leaves it off (the same write redwood_adreno.c and beamProbe() make).
+	 * Reading the controller with that clock off took the whole phone down once.
+	 */
+	{
+		static vm_offset_t dispcc;
+		uint32_t bus;
+
+		if (dispcc == 0) {
+			dispcc = ml_io_map((vm_offset_t) DPU_DISPCC_BASE, 0x2000);
+		}
+		if (dispcc != 0) {
+			bus = *(volatile uint32_t *)(dispcc + DISPCC_MDSS_AHB_CBCR);
+			if (bus & CBCR_OFF) {
+				*(volatile uint32_t *)(dispcc + DISPCC_MDSS_AHB_CBCR) = bus | CBCR_ENABLE;
+				IOSleep(10);
+			}
+			IOLog("MiniIOMobileFramebuffer: fb_scan: the display block's bus clock %#x\n",
+			    *(volatile uint32_t *)(dispcc + DISPCC_MDSS_AHB_CBCR));
+		}
+	}
+	mdp = ml_io_map((vm_offset_t) DPU_MDP_BASE, DPU_MDP_SIZE);
+	if (mdp == 0) {
+		IOLog("MiniIOMobileFramebuffer: fb_scan: the display controller cannot be mapped\n");
+		return;
+	}
+	physical = (uint64_t) kvtophys((vm_offset_t) panel);
+	IOLog("MiniIOMobileFramebuffer: fb_scan: the panel's buffer at %p, physical %#llx\n",
+	    panel, physical);
+	for (unsigned p = 0; p < sizeof(pipes) / sizeof(pipes[0]); p++) {
+		uint32_t base = pipes[p];
+		unsigned found = 0;
+
+		for (unsigned off = 0; off + 8 <= DPU_SSPP_SRC_SIZE; off += 4) {
+			uint32_t lo = *(volatile uint32_t *)(mdp + base + off);
+			uint32_t hi = *(volatile uint32_t *)(mdp + base + off + 4);
+
+			if ((uint64_t) lo == (physical & 0xffffffffu) ||
+			    ((uint64_t) hi << 32 | lo) == physical) {
+				IOLog("MiniIOMobileFramebuffer: fb_scan: pipe %#x + %#x = %#x %#x\n",
+				    base, off, hi, lo);
+				found++;
+				if (found >= 4) {
+					break;
+				}
+			}
+		}
+		if (found == 0) {
+			IOLog("MiniIOMobileFramebuffer: fb_scan: pipe %#x: nothing (first words %#x %#x %#x %#x)\n",
+			    base, *(volatile uint32_t *)(mdp + base), *(volatile uint32_t *)(mdp + base + 4),
+			    *(volatile uint32_t *)(mdp + base + 8), *(volatile uint32_t *)(mdp + base + 0xc));
+		}
+	}
+}
+
+
+
+extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+
+static void
+panelBacklight(uint32_t level)
+{
+	vm_offset_t dsi;
+	IOBufferMemoryDescriptor *md;
+	addr64_t phys = 0;
+	uint8_t *packet;
+
+	dsi = ml_io_map((vm_offset_t) DSI_CTRL_PHYS, 0x400);
+	if (dsi == 0) {
+		IOLog("MiniIOMobileFramebuffer: bl: the DSI controller cannot be mapped\n");
+		return;
+	}
+	IOLog("MiniIOMobileFramebuffer: bl: clk_ctrl %#x ctrl %#x cmd_dma_ctrl %#x dma_base %#x dma_len %#x trig %#x\n",
+	    *(volatile uint32_t *)(dsi + DSI_CLK_CTRL + DSI_6G_SHIFT),
+	    *(volatile uint32_t *)(dsi + DSI_CTRL + DSI_6G_SHIFT),
+	    *(volatile uint32_t *)(dsi + DSI_CMD_DMA_CTRL + DSI_6G_SHIFT),
+	    *(volatile uint32_t *)(dsi + DSI_DMA_BASE + DSI_6G_SHIFT),
+	    *(volatile uint32_t *)(dsi + DSI_DMA_LEN + DSI_6G_SHIFT),
+	    *(volatile uint32_t *)(dsi + DSI_TRIG_DMA + DSI_6G_SHIFT));
+
+	md = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, 0, 0x1000, 0x1000);
+	if (md == NULL) {
+		IOLog("MiniIOMobileFramebuffer: bl: no packet memory\n");
+		return;
+	}
+	phys = md->getPhysicalSegment(0, NULL, 0);
+	packet = (uint8_t *) md->getBytesNoCopy();
+	packet[0] = 0x15;                       /* DCS short write, one parameter */
+	packet[1] = 0x51;                       /* set brightness */
+	packet[2] = (uint8_t) level;
+
+	*(volatile uint32_t *)(dsi + DSI_DMA_BASE + DSI_6G_SHIFT) = (uint32_t) phys;
+	*(volatile uint32_t *)(dsi + DSI_DMA_LEN + DSI_6G_SHIFT) = 3;
+	__asm__ volatile("dsb sy" ::: "memory");
+	*(volatile uint32_t *)(dsi + DSI_TRIG_DMA + DSI_6G_SHIFT) = 1;
+	__asm__ volatile("dsb sy" ::: "memory");
+	IOSleep(20);
+
+	IOLog("MiniIOMobileFramebuffer: bl: sent DCS 0x51 = %u (packet at %#llx), trig now %#x\n",
+	    level, (unsigned long long) phys, *(volatile uint32_t *)(dsi + DSI_TRIG_DMA + DSI_6G_SHIFT));
+	md->release();
+}
+         /* 0: frames written whenever their beat comes */
 /*
  * Boot-arg fb_threads=N (1 to 8): so many processors scale a frame onto the panel together (see
  * drawRows()). Three by default: a frame is in the panel's memory 3 ms after its turn instead of 9
@@ -309,6 +546,21 @@ public:
 	void drawLayer(MiniIOSurface * s, const int32_t * src, const int32_t * dst);
 	void drawRows(const struct RowJob * job, int32_t y0, int32_t y1, uint32_t * blendRow);
 	static void helperMain(void * self, wait_result_t result);
+	static void beamProbeMain(void * self, wait_result_t result);
+	vm_offset_t panelInterface(void);
+	void beamProbe(void);
+	uint64_t beamNextScan(uint64_t now);
+	void beamWait(const struct RowJob * job, int32_t lastRow);
+	void beamShareDone(const struct RowJob * job, unsigned share, int32_t firstRow, int32_t lastRow, uint64_t began);
+	/* fb_beam: the display interface's registers, its scan, and what the shares did against it */
+	vm_offset_t     fBeamIntf;
+	uint32_t        fBeamLines;
+	uint64_t        fBeamPeriod;
+	uint64_t        fBeamScan;
+	int64_t         fBeamShare;
+	uint32_t        fStatScans, fStatScansMissed;
+	uint64_t        fStatShareTime[8];
+	uint32_t        fStatShares[8], fStatShareTorn[8], fStatShareClose[8];
 	/* the scaling shared out (fb_threads): fThreads drawers, the presenter and fThreads - 1 helpers */
 	unsigned        fThreads;
 	IOLock *        fHelperLock;
@@ -423,10 +675,20 @@ IOMobileFramebuffer::start(IOService * provider)
 		thread_set_thread_name(thread, "frames to the panel: a helper");
 		thread_deallocate(thread);
 	}
+	if (kernel_thread_start(&IOMobileFramebuffer::beamProbeMain, this, &thread) == KERN_SUCCESS) {
+		thread_set_thread_name(thread, "frames to the panel: the scan");
+		thread_deallocate(thread);
+	}
 	fBase = (uint8_t *) vinfo.v_baseaddr;
 	fPanelWidth = vinfo.v_width;
 	fPanelHeight = vinfo.v_height;
 	fRowBytes = vinfo.v_rowbytes;
+	if (gBacklight != 0) {
+		panelBacklight(gBacklight);
+	}
+	if (gScanLayers != 0) {
+		scanLayerAddress(fBase);
+	}
 	fWidth = gFBWidth ? gFBWidth : fPanelWidth;
 	fHeight = gFBHeight ? gFBHeight : fPanelHeight;
 	if (gFBScale != 0 && gFBScale != kFBDefaultScale) {
@@ -600,6 +862,7 @@ struct RowJob {
 	uint32_t        stride;
 	int32_t         sx, sy, sw, sh, px0, py0, px1, py1, cx0, cx1;
 	bool            filter, unscaled;
+	uint64_t        scan;           /* fb_beam: when the scan that is to show the frame begins */
 };
 
 void
@@ -679,6 +942,188 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 	}
 }
 
+
+/*
+ * fb_beam, as HakiOS 2.3.4 has it: the display interface's own counters say which line the
+ * panel is scanning, and every share of the rows is written behind that line.
+ *
+ * The registers are the DPU's interface block (Linux's dpu_hw_intf.c): at the interface's
+ * base, 0x000 is the timing engine's enable, 0x0ac counts frames, 0x0b0 is the line being
+ * scanned. Our panel's interface is INTF_1 at 0x0ae36000 (the device tree's
+ * mdss_dsi0/mdp_intf_base); fb_intf=PHYSICAL overrides it for another port.
+ *
+ * The probe runs a minute after the driver starts: what the kernel says in its first minute
+ * does not come back with the phone's log, and a counter that does not count must not be
+ * trusted. Until it has passed, or if it refuses, frames stay on their beat.
+ */
+extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+
+vm_offset_t
+IOMobileFramebuffer::panelInterface(void)
+{
+	static vm_offset_t mapped;
+	uint32_t phys = DPU_SM8650_INTF1;
+
+	if (!PE_parse_boot_argn("fb_intf", &phys, sizeof(phys))) {
+		phys = DPU_SM8650_INTF1;
+	}
+	if (phys == 0) {
+		return 0;
+	}
+	if (mapped == 0) {
+		mapped = ml_io_map((vm_offset_t) phys, 0x400);
+	}
+	return mapped;
+}
+
+void
+IOMobileFramebuffer::beamProbeMain(void * self, wait_result_t result __unused)
+{
+	((IOMobileFramebuffer *) self)->beamProbe();
+}
+
+void
+IOMobileFramebuffer::beamProbe(void)
+{
+	vm_offset_t intf;
+	uint32_t first, frames, line, lines = 0, smallest = ~0u;
+	uint64_t began, ended, until;
+
+	IOSleep(BEAM_PROBE_DELAY_MS);
+	if (!gBeam) {
+		return;
+	}
+	intf = panelInterface();
+	if (intf == 0) {
+		IOLog("MiniIOMobileFramebuffer: fb_beam: no display interface known for this SoC (fb_intf=): frames stay on their beat\n");
+		return;
+	}
+	/*
+	 * The display block's registers cannot be read until the bus clock of that block runs:
+	 * the loader leaves it off, nobody in the system reads them. One write turns it on (the
+	 * same one redwood_adreno.c makes for its own probe).
+	 */
+	{
+		static vm_offset_t dispcc;
+		uint32_t bus;
+
+		if (dispcc == 0) {
+			dispcc = ml_io_map((vm_offset_t) DPU_DISPCC_BASE, 0x2000);
+		}
+		if (dispcc == 0) {
+			IOLog("MiniIOMobileFramebuffer: fb_beam: the display block's clocks cannot be mapped: frames stay on their beat\n");
+			return;
+		}
+		bus = *(volatile uint32_t *)(dispcc + DISPCC_MDSS_AHB_CBCR);
+		if (bus & CBCR_OFF) {
+			*(volatile uint32_t *)(dispcc + DISPCC_MDSS_AHB_CBCR) = bus | CBCR_ENABLE;
+			IOSleep(10);
+			bus = *(volatile uint32_t *)(dispcc + DISPCC_MDSS_AHB_CBCR);
+		}
+		if (bus & CBCR_OFF) {
+			IOLog("MiniIOMobileFramebuffer: fb_beam: the display block's bus clock does not run (%#x): frames stay on their beat\n", bus);
+			return;
+		}
+	}
+	if (!(*(volatile uint32_t *)(intf + INTF_TIMING_ENGINE_EN) & 1)) {
+		IOLog("MiniIOMobileFramebuffer: fb_beam: the interface's timing engine is off (%#x): frames stay on their beat\n",
+		    *(volatile uint32_t *)(intf + INTF_TIMING_ENGINE_EN));
+		return;
+	}
+	first = *(volatile uint32_t *)(intf + INTF_FRAME_COUNT);
+	nanoseconds_to_absolutetime(100 * NSEC_PER_MSEC, &until);
+	until += mach_absolute_time();
+	while (*(volatile uint32_t *)(intf + INTF_FRAME_COUNT) == first && mach_absolute_time() < until) {
+	}
+	began = mach_absolute_time();
+	first = *(volatile uint32_t *)(intf + INTF_FRAME_COUNT);
+	nanoseconds_to_absolutetime(50 * NSEC_PER_MSEC, &until);
+	until += began;
+	while (mach_absolute_time() < until) {
+		line = *(volatile uint32_t *)(intf + INTF_LINE_COUNT);
+		lines = line > lines ? line : lines;
+		smallest = line < smallest ? line : smallest;
+	}
+	IOSleep(450);
+	frames = *(volatile uint32_t *)(intf + INTF_FRAME_COUNT);
+	nanoseconds_to_absolutetime(100 * NSEC_PER_MSEC, &until);
+	until += mach_absolute_time();
+	while (*(volatile uint32_t *)(intf + INTF_FRAME_COUNT) == frames && mach_absolute_time() < until) {
+	}
+	ended = mach_absolute_time();
+	frames = *(volatile uint32_t *)(intf + INTF_FRAME_COUNT) - first;
+	if (frames == 0 || lines < fPanelHeight || lines > fPanelHeight * 2 || smallest > fPanelHeight / 4) {
+		IOLog("MiniIOMobileFramebuffer: fb_beam: the interface's counters do not count as they should (%u frames, lines %u to %u): "
+		    "frames stay on their beat\n", frames, smallest, lines);
+		return;
+	}
+	fBeamLines = lines + 1;
+	fBeamPeriod = (ended - began) / frames;
+	absolutetime_to_nanoseconds(fBeamPeriod, &began);
+	IOLog("MiniIOMobileFramebuffer: fb_beam: the panel's scan is %u lines, %llu us: frames are written behind it from now on\n",
+	    fBeamLines, began / NSEC_PER_USEC);
+	__atomic_thread_fence(__ATOMIC_RELEASE);
+	fBeamIntf = intf;
+}
+
+/* When the next scan the frame can be whole for begins. */
+uint64_t
+IOMobileFramebuffer::beamNextScan(uint64_t now)
+{
+	uint32_t line = *(volatile uint32_t *)(fBeamIntf + INTF_LINE_COUNT);
+	uint64_t scan = now - fBeamPeriod * (line < fBeamLines ? line : fBeamLines - 1) / fBeamLines + fBeamPeriod;
+	uint64_t over = fThreads != 0 ? fBeamPeriod / fThreads : 0;
+	uint64_t margin = (fBeamShare > (int64_t) over ? (uint64_t) fBeamShare - over : 0) + fBeamPeriod / 16;
+	bool missed = false;
+
+	if (now + margin > scan) {
+		scan += fBeamPeriod;
+		missed = true;
+	}
+	while (fBeamScan != 0 && scan < fBeamScan + fBeamPeriod / 2) {
+		scan += fBeamPeriod;
+	}
+	fStatScans++;
+	fStatScansMissed += missed;
+	return scan;
+}
+
+/* A share of the rows that ends at lastRow waits for the scan before the frame's to have passed it. */
+void
+IOMobileFramebuffer::beamWait(const struct RowJob * job, int32_t lastRow)
+{
+	if (job->scan != 0) {
+		uint64_t lines = (uint64_t) lastRow + (fBeamLines - fPanelHeight);
+		uint64_t passed = job->scan - fBeamPeriod + fBeamPeriod * lines / fBeamLines;
+
+		if (mach_absolute_time() < passed) {
+			clock_delay_until(passed);
+		}
+	}
+}
+
+/* What a share of the rows did against the scan it is for. */
+void
+IOMobileFramebuffer::beamShareDone(const struct RowJob * job, unsigned share, int32_t firstRow, int32_t lastRow, uint64_t began)
+{
+	uint64_t now = mach_absolute_time();
+
+	if (share < 8) {
+		__atomic_fetch_add(&fStatShareTime[share], now - began, __ATOMIC_RELAXED);
+		__atomic_fetch_add(&fStatShares[share], 1, __ATOMIC_RELAXED);
+	}
+	if (job->scan != 0 && fBeamPeriod != 0) {
+		uint64_t blank = fBeamLines - fPanelHeight;
+		uint64_t top = job->scan + fBeamPeriod * ((uint64_t) firstRow + blank) / fBeamLines;
+		uint64_t bottom = job->scan + fBeamPeriod * ((uint64_t) lastRow + blank) / fBeamLines;
+
+		if (now > bottom && share < 8) {
+			__atomic_fetch_add(&fStatShareClose[share], 1, __ATOMIC_RELAXED);
+		}
+		(void) top;
+	}
+}
+
 /* A helper of the scaling (fb_threads): waits for rows to do, does them, says so. */
 void
 IOMobileFramebuffer::helperMain(void * self, wait_result_t result __unused)
@@ -707,7 +1152,13 @@ IOMobileFramebuffer::helperMain(void * self, wait_result_t result __unused)
 		y0 = job->py0 + (int32_t) ((int64_t) rows * (index + 1) / fb->fThreads);
 		y1 = job->py0 + (int32_t) ((int64_t) rows * (index + 2) / fb->fThreads);
 		blend = fb->fHelperBlend[index];
-		fb->drawRows(job, y0, y1, blend);
+		fb->beamWait(job, y1);
+		{
+			uint64_t began = mach_absolute_time();
+
+			fb->drawRows(job, y0, y1, blend);
+			fb->beamShareDone(job, index + 1, y0, y1, began);
+		}
 		IOLockLock(fb->fHelperLock);
 		fb->fHelpersBusy--;
 		if (fb->fHelpersBusy == 0) {
@@ -816,8 +1267,14 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 	job.cx1 = cx1;
 	job.filter = filter;
 	job.unscaled = px1 - px0 == sw && py1 - py0 == sh && px0 >= 0 && (uint32_t) px1 <= fPanelWidth;
+	job.scan = fBeamScan;
 	if (fThreads <= 1 || fDiff || fHelpersStarted + 1 < fThreads) {
+		uint64_t wrote;
+
+		beamWait(&job, py1);
+		wrote = mach_absolute_time();
 		drawRows(&job, py0, py1, fBlendRow);
+		beamShareDone(&job, 0, py0, py1, wrote);
 		return;
 	}
 	/* shared out: the helpers take their rows, this thread the first share, then waits for them */
@@ -827,7 +1284,18 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 	fHelperGeneration++;
 	IOLockWakeup(fHelperLock, &fHelperGeneration, false);
 	IOLockUnlock(fHelperLock);
-	drawRows(&job, py0, py0 + (int32_t) ((int64_t) (py1 - py0) / fThreads), fBlendRow);
+	{
+		int32_t last = py0 + (int32_t) ((int64_t) (py1 - py0) / fThreads);
+		uint64_t wrote;
+
+		beamWait(&job, last);
+		wrote = mach_absolute_time();
+		drawRows(&job, py0, last, fBlendRow);
+		beamShareDone(&job, 0, py0, last, wrote);
+		wrote = mach_absolute_time() - wrote;
+		/* (on the average, lately: one preempted now and then is no reason to give up a scan every time) */
+		fBeamShare += (int64_t) (wrote - fBeamShare) / 8;
+	}
 	IOLockLock(fHelperLock);
 	while (fHelpersBusy != 0) {
 		IOLockSleep(fHelperLock, &fHelpersBusy, THREAD_UNINT);
@@ -874,6 +1342,8 @@ IOMobileFramebuffer::reportFrameTimes(void)
 }
 
 /* SwapEnd: the swap is handed to the thread that puts frames on the panel, as soon as that has no other waiting. */
+
+
 void
 IOMobileFramebuffer::present(const uint8_t * swap)
 {
@@ -961,7 +1431,11 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	}
 	fStatWaiting += mach_absolute_time() - began;
 	began = ready = mach_absolute_time();
-	if (gOnTheBeat) {
+	fBeamScan = fBeamIntf != 0 ? beamNextScan(began) : 0;
+	if (fBeamIntf != 0) {
+		/* (on the panel when that scan reads it: that is the beat now, kept by the panel) */
+		fStatOnBeat++;
+	} else if (gOnTheBeat) {
 		uint64_t period, aim, next;
 
 		nanoseconds_to_absolutetime(NSEC_PER_SEC / refreshHz(), &period);
@@ -1308,6 +1782,9 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 	uint64_t * out = args->scalarOutput;
 	MiniIOSurface * s;
 
+	fb_shared_record(selector, args->scalarInputCount > 0 ? in[0] : 0,
+	    args->scalarInputCount > 1 ? in[1] : 0);
+
 	if (selector < 128 && gFBCalls[selector] < gFBTrace) {
 		char procname[32] = "?";
 
@@ -1516,6 +1993,7 @@ class IOAcceleratorES : public IOService
 
 public:
 	virtual IOReturn setProperties(OSObject * properties) APPLE_KEXT_OVERRIDE;
+	virtual void registerService(IOOptionBits options = 0) APPLE_KEXT_OVERRIDE;
 };
 
 OSDefineMetaClassAndStructors(IOAcceleratorES, IOService);
@@ -1550,6 +2028,31 @@ OSDefineMetaClassAndStructors(IOAcceleratorES, IOService);
  * Everything else is refused, and refused whole, before anything is set: every process on the
  * machine can reach this method and the only thing it exists for is this one switch.
  */
+/*
+ * The two names Metal reads are published HERE, when the service registers, and not left to user
+ * space alone. Measured on 2026-11-09: launchd and the daemons it starts are born before rc.jobs
+ * reaches /redwood/bin/metal_props, so backboardd asked Metal for a device while the service
+ * carried neither name -- the same probe read "MetalPluginName = RedwoodMetal" as root before
+ * launchd and "(none)" as mobile after it -- and the window server stayed on OpenGL ES. With
+ * them set at registration they exist before any process is born.
+ *
+ * The boot argument is read here rather than through gAcceleratorTakesProperties: this runs
+ * while the framebuffer's own start is still on its way, and the argument is what decides it.
+ */
+void
+IOAcceleratorES::registerService(IOOptionBits options)
+{
+	uint32_t metal = 0;
+
+	IOService::registerService(options);
+	if (PE_parse_boot_argn("metal", &metal, sizeof(metal)) && metal != 0) {
+		setProperty(kAcceleratorPluginNameKey, "RedwoodMetal");
+		setProperty(kAcceleratorPluginClassNameKey, "RedwoodMetalDevice");
+		IOLog("IOAcceleratorES: Metal plug-in named at registration: %s / %s\n",
+		    kAcceleratorPluginNameKey, kAcceleratorPluginClassNameKey);
+	}
+}
+
 IOReturn
 IOAcceleratorES::setProperties(OSObject * properties)
 {
@@ -1645,10 +2148,31 @@ MiniIOMobileFramebufferShow(const uint8_t * pixels, uint32_t width, uint32_t hei
 	if (vinfo.v_baseaddr == 0 || vinfo.v_depth != 32) {
 		return;
 	}
-	for (uint32_t y = 0; y < rows; y++) {
-		memcpy((void *) (vinfo.v_baseaddr + (size_t) y * vinfo.v_rowbytes), pixels + (size_t) y * rowBytes,
-		    (size_t) columns * 4);
+	if (gBrightnessPercent >= 100) {
+		for (uint32_t y = 0; y < rows; y++) {
+			memcpy((void *) (vinfo.v_baseaddr + (size_t) y * vinfo.v_rowbytes),
+			    pixels + (size_t) y * rowBytes, (size_t) columns * 4);
+		}
+		return;
 	}
+	for (uint32_t y = 0; y < rows; y++) {
+		uint32_t *dst = (uint32_t *) (vinfo.v_baseaddr + (size_t) y * vinfo.v_rowbytes);
+		const uint32_t *src = (const uint32_t *) (pixels + (size_t) y * rowBytes);
+
+		for (uint32_t x = 0; x < columns; x++) {
+			uint32_t p = src[x];
+
+			dst[x] = ((uint32_t) gBrightnessTable[(p >> 16) & 0xff] << 16) |
+			    ((uint32_t) gBrightnessTable[(p >> 8) & 0xff] << 8) |
+			    (uint32_t) gBrightnessTable[p & 0xff] | (p & 0xff000000u);
+		}
+	}
+}
+
+static void
+fb_record_probe(void)
+{
+	fb_shared_record(0xffffffffu, 0xfeedfaceu, 0);
 }
 
 void
@@ -1660,6 +2184,7 @@ MiniIOMobileFramebufferStart(IOService * provider)
 		OSSafeReleaseNULL(fb);
 		return;
 	}
+	fb_record_probe();
 	if (fb->start(provider)) {
 		publishDisplayNode();
 		publishAccelerator(provider);

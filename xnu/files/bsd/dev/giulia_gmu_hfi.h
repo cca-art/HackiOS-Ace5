@@ -256,8 +256,25 @@ static bool a750_hfi_query(struct a750_hfi *s, struct a750_memory *m, vm_offset_
     }
     if (good && stage>=16) good=a750_gx_prepare(s);
     if (good && stage>=15) {
-        /* Lowest stock operating point, 231 MHz / bandwidth index 1. */
-        uint32_t vote[]={0,1,1,1};
+        /* The operating point the GMU is told to keep: its vote is the floor the governor may
+         * raise. The port began at the lowest stock point (231 MHz, bandwidth index 1), which is
+         * why frames took 16 to 64 ms; the default is now the highest table entry (903 MHz, the
+         * last bandwidth index), and gpu_level=N / gpu_bw=N pick another (0..12, 0..9). */
+        /* Default: the top of the table (903 MHz, bandwidth index 9). The port shipped with
+         * level 1 / bandwidth 1 (231 MHz) and it is why a frame took 16 to 64 ms; the comment
+         * above promised the highest entry, the initialiser had not followed it. */
+        uint32_t level=12, bandwidth=9;
+        PE_parse_boot_argn("gpu_level",&level,sizeof(level));
+        PE_parse_boot_argn("gpu_bw",&bandwidth,sizeof(bandwidth));
+        if (level>12) level=12;
+        if (bandwidth>9) bandwidth=9;
+        uint32_t vote[]={0,1,level,bandwidth};
+        {
+            static const uint32_t freq[] = { 0, 231000, 310000, 366000, 422000, 500000, 578000,
+                629000, 680000, 720000, 770000, 834000, 903000 };
+            a750_log("ace5-gpu: the operating point asked for: level %u (%u MHz), bandwidth %u\n",
+                level, level < sizeof(freq) / sizeof(freq[0]) ? freq[level] : 0, bandwidth);
+        }
         good=a750_hfi_send(s,30,vote,4,false,NULL);
         bool requested=false;
         if (good) {

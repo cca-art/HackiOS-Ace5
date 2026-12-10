@@ -32,6 +32,8 @@ run.add_argument('--root-image', type=Path, help='Local small APFS image, e.g. w
 run.add_argument('--touch', action='store_true', help='Enable the giulia S3910 driver; requires --kernel')
 run.add_argument('--gpu-probe', type=int, choices=range(1, 21),
                  help='Ace 5 GPU probe: 1 GCC, 2 GPUCC, 3 CX power, 4 XO clocks/GMU, 5 TCM, 6 streams, 7 firmware, 8 SMMU, 9 operating clocks, 10 GMU boot, 11 HFI query, 12 power tables, 13 core firmware, 14 scheduler memory, 15 GX power, 16 GPU SMMU and firmware, 17 CP initialization, 18 ZAP authentication, 19 nonsecure CP DMA, 20 BR/BV indirect buffer; requires --kernel')
+run.add_argument('--cpus', type=int, default=1, help='How many processors XNU starts (default 1)')
+run.add_argument('--append', default='', help='Extra boot arguments appended verbatim')
 run.add_argument('--bootcpu', type=int, choices=[0, 1], default=0,
                  help='0: validated boot core; 1: experimental separate USB observer core')
 run.add_argument('--live-log', action='store_true',
@@ -157,8 +159,17 @@ try:
             raise RuntimeError('seconds must be 0..3600')
         if args.command == 'run' and args.live_log and (args.bootcpu!=1 or seconds==0):
             raise RuntimeError('--live-log requires --bootcpu 1 and a finite return timer')
-        commandline = (f'cpus=1 loader_return_after={seconds} epoch={int(time.time())} sb_delay=8 '
+        commandline = (f'cpus={getattr(args, "cpus", 1)} loader_return_after={seconds} epoch={int(time.time())} sb_delay=8 '
                        'touchscreen=0 buttons=0 cpufreq=0 gpu=0 wifi=0 adsp=0')
+        if getattr(args, 'append', ''):
+            # --append overrides: a key given here replaces the same key in the base
+            # string, so "gpu=1" wins over the "gpu=0" written above instead of
+            # sitting behind it (the kernel takes the first occurrence).
+            extra = args.append.split()
+            keys = {t.split('=', 1)[0] for t in extra if '=' in t}
+            kept = [t for t in commandline.split()
+                    if t.split('=', 1)[0] not in keys]
+            commandline = ' '.join(kept + extra)
         if args.command == 'run' and args.touch:
             if not args.kernel:
                 raise RuntimeError('--touch requires an explicit locally built --kernel')
@@ -222,8 +233,8 @@ try:
                    f'kernel={kernel.resolve()}']
         if args.command == 'run':
             root_image = args.root_image or ROOT / 'userland/root.apfs'
-            if not root_image.is_file() or not 0 < root_image.stat().st_size <= 32 * 1024 * 1024:
-                raise RuntimeError('Missing or oversized small root image (limit 32 MiB)')
+            if not root_image.is_file() or not 0 < root_image.stat().st_size <= 47 * 1024 * 1024:
+                raise RuntimeError('Missing or oversized small root image (limit 47 MiB)')
             print('Root image SHA-256:', hashlib.sha256(root_image.read_bytes()).hexdigest(), flush=True)
             command.append(f'ramdisk={root_image.resolve()}')
         command += ['--cmdline', commandline]
