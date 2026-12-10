@@ -24,6 +24,11 @@ ap.add_argument('--wallpaper', action='store_true', help='Include PosterBoard; p
 ap.add_argument('--compositor-threading', choices=['auto', 'inline'],
                 help='auto: Mesa default; inline: avoid driver-thread handoff in backboardd on a single CPU; omitted: preserve base')
 ap.add_argument('--jobs', type=Path, help='rc.jobs recipe; defaults to the Metal suite or Settings scenario')
+ap.add_argument('--rest', action='store_true',
+                help='also make the rest of the iOS jobs: every on-demand service whose program is in '
+                     'the image (mkjobs.py --rest). Without it only the labels named below exist, and an '
+                     'application that asks for any other service gets nobody: Photos asked for '
+                     'com.apple.photos.service forty times and aborted')
 args = ap.parse_args()
 
 if args.app and not args.metal:
@@ -55,16 +60,45 @@ if args.compositor_threading:
     required.append(args.base / 'LaunchDaemons/com.apple.backboardd.plist')
 labels = ['com.apple.sleepd', 'com.apple.configd']
 if args.wallpaper:
+    # The widgets' service: SpringBoard asks launchd for com.apple.chronoservices and, without a
+    # job for it, the widgets stay empty ("Could not find job with label com.apple.chronod").
+    # Its program is in the system image (ChronoCore.framework/Support/chronod), so only the job
+    # has to be here.
+    labels.append('com.apple.chronod')
+    # Services whose absence makes applications hang or quit: SpringBoard's own log was full of
+    # failed lookups for these (tccd alone 310 times a session -- every privacy question an
+    # application asks goes unanswered and it waits), and a missing AudioSession is why the
+    # ringtones page draws nothing. Their programs are in the system image; only the jobs are here.
+    labels += ['com.apple.tccd', 'com.apple.tccd.system', 'com.apple.fontservicesd',
+               'com.apple.splashboardd']
     # Predecoded PNG layers preserve the stock CAML animation without starting
     # mediaserverd and its audio/watch dependencies just to decode wallpaper.
     labels.append('com.apple.PosterBoard')
     required.append(args.ios_root / 'Applications/PosterBoard.app/PosterBoard')
+    # The services the crashing applications actually ask for. --rest is meant to bring all of them
+    # and does not: the 17 November build printed "397 more jobs" and the image it packed still held
+    # only these curated ones, so every application that touched MediaPlayer -- Mail, Photos, Music,
+    # AppleTV, Podcasts, Settings, all eleven of them -- died of an uncaught exception thrown inside
+    # MediaPlayer's own dispatch block. These are named here instead, on the path that is known to
+    # reach the image. Each is still dropped (with a line in the log) if its program or plist is not
+    # in the extracted tree.
+    labels += ['com.apple.mediaremoted', 'com.apple.assetsd', 'com.apple.photolibraryd',
+               'com.apple.healthd', 'com.apple.accountsd', 'com.apple.passd',
+               'com.apple.itunesstored', 'com.apple.storekitagent']
 for label in labels:
     folder = 'LaunchAngels' if label == 'com.apple.PosterBoard' else 'LaunchDaemons'
     required.append(args.ios_root / 'System/Library' / folder / (label + '.plist'))
-for path in required:
-    if not path.is_file():
-        ap.error(f'missing input: {path}')
+missing = [p for p in required if not p.is_file()]
+for path in missing:
+    print(f'prepare-gpu-root: missing input, skipping: {path}')
+# a missing job plist must not fail the build: drop its label instead
+if missing:
+    def _label_of(path):
+        return path.name[:-len('.plist')]
+    gone = {_label_of(p) for p in missing}
+    labels = [l for l in labels if l not in gone]
+    if not labels:
+        ap.error('no launchd job left to add')
 shutil.copytree(args.base, args.output, symlinks=True)
 for src, dst in copies:
     target = args.output / dst
@@ -84,9 +118,11 @@ for label in labels:
     target = job_dir / (label + '.plist')
     if target.is_symlink():
         target.unlink()
-subprocess.run([sys.executable, str(REPO / 'userland/mkjobs.py'),
-                str(args.ios_root.resolve()), str(job_dir.resolve()),
-                *labels], cwd=REPO, check=True)
+mkjobs_args = [sys.executable, str(REPO / 'userland/mkjobs.py')]
+if args.rest:
+    mkjobs_args.append('--rest')
+mkjobs_args += [str(args.ios_root.resolve()), str(job_dir.resolve()), *labels]
+subprocess.run(mkjobs_args, cwd=REPO, check=True)
 if args.compositor_threading:
     target = job_dir / 'com.apple.backboardd.plist'
     if target.is_symlink():
@@ -101,4 +137,5 @@ if args.compositor_threading:
     else:
         env.pop('GALLIUM_THREAD', None)
     target.write_bytes(plistlib.dumps(job))
+print(f'prepare-gpu-root: {len(list(job_dir.glob("*.plist")))} job plists in {job_dir}')
 print(f'Prepared {args.output.resolve()} (no image or device changed)')

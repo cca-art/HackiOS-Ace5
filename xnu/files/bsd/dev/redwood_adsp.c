@@ -286,7 +286,12 @@ put(struct block *b, const char *name, uint32_t offset, uint32_t value)
 
 /* ---- the shared memory (redwood_wifi.c, step 1) --------------------------------------------------- */
 
-#define SMEM_PHYS               0x80900000UL
+/* The Ace 5's numbers, read out of its own device tree (smp2p-adsp, glink-edge, reserved-memory):
+ *   smem_region@81d00000            2 MB
+ *   adspslpi_region@9df00000        0x5280000 = 86.5 MB
+ *   mboxes = <&ipcc 0x42 3 0> (glink) and <&ipcc 0x42 3 2> (smp2p): the same signals as the POCO,
+ *   but IPCC client 0x42 (66), not 3; the DSP is still processor 2 in the shared memory. */
+#define SMEM_PHYS               0x81d00000UL
 #define SMEM_SIZE               0x00200000u
 #define SMEM_US                 0
 #define SMEM_ADSP               2               /* dt: qcom,remote-pid of qcom,smp2p-adsp and qcom,glink/adsp */
@@ -610,11 +615,16 @@ static struct block aoss = { "mailbox", 0x0c300000, 0x400 };
 #define IPCC_CLEAR              0x1c
 #define IPCC_NOBODY             0xffffffffu
 #define IPCC_AOP                0u
-#define IPCC_LPASS              3u              /* dt: mboxes of qcom,smp2p-adsp and qcom,glink/adsp */
+/* The number in mboxes = <&ipcc 3 2> is the mailbox's phandle, then the client and the signal:
+ * the phandle of /soc/qcom,ipcc@406000 is 0x42, and the client the audio DSP's channels use is 3
+ * (LPASS), with signal 2 for SMP2P and 0 for GLINK. 0x42 taken for the client would have written 66
+ * into the target field of every IPCC_SEND, and the mailbox is at 0x406000, not 0x408000: the 19:38
+ * run read 0x408010, off the end of the block, and the abort followed. */
+#define IPCC_LPASS              3u              /* dt: <&ipcc 3 ...> of smp2p-adsp and glink-edge */
 #define IPCC_GLINK              0u
 #define IPCC_SMP2P              2u
 
-static struct block ipcc = { "ipcc", 0x00408000, 0x1000 };
+static struct block ipcc = { "ipcc", 0x00406000, 0x1000 };      /* dt: /soc/qcom,ipcc@406000 */
 
 static struct {
 	uint32_t glink, smp2p, said;
@@ -961,8 +971,8 @@ step_survey(void)
 
 /* ---- step 2: the firmware -------------------------------------------------------------------------- */
 
-#define ADSP_MEMORY             0x86700000u     /* dt: reserved-memory adsp@86700000, memory-region of qcom,lpass@3700000 */
-#define ADSP_MEMORY_SIZE        0x04000000u
+#define ADSP_MEMORY             0x9df00000u     /* dt: reserved-memory adspslpi_region@9df00000 */
+#define ADSP_MEMORY_SIZE        0x05280000u     /* 86.5 MB, the adspslpi region */
 #define PAS_ADSP                1               /* dt: qcom,pas-id */
 
 
@@ -1030,26 +1040,29 @@ redwood_adsp_fw_free(const uint8_t *data, uint64_t size)
 	kfree_data(ours, size);
 }
 
-/* A file of fw/ in the small image (ADSP=1 userland/build.sh puts fw-audio/ there), else of /fw on the root (above). */
+/* A file of fw/ in the small image (ADSP=1 userland/build.sh puts fw-audio/ there), else of the
+ * system image's volume (SYSTEM=1, prepare-gpu-system.py --fw). */
 extern const uint8_t *redwood_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);
+static int image_disk;                  /* which of the two RAM disks fw/ was found in: 1 the small image, 0 the system image */
 static const uint8_t *
 image_file(const char *name, uint64_t *size)
 {
 	{
-		const uint8_t *data = redwood_image_file("fw", name, size, NULL);  /* (redwood_image.c) */
+		int disk = -1;
+		const uint8_t *data = redwood_image_file("fw", name, size, &disk);  /* (redwood_image.c) */
 
 		if (data != NULL) {
+			image_disk = disk;
 			return data;
 		}
 	}
-	{
-		const uint8_t *data = root_file(name, size);
-
-		if (data != NULL) {
-			from_root = true;
-			return data;
-		}
-	}
+	/* The root-file-system fallback is gone: it was the only caller of root_file() in the kernel, and
+	 * on the phone it aborted in _rd -- a read of an address nothing maps -- the moment the DSP's
+	 * firmware was asked for at /fw (19:10 run: "Unclassified kernel abort ... far=0xfffffffbf90b8010").
+	 * The image is read through redwood_image_file() above instead, which reads the APFS container of
+	 * whichever RAM disk carries fw/ (md1 the payload, md0 the system image): the firmware for the
+	 * system image goes to fw/ of its volume, not to /fw of a mounted root. */
+	(void)from_root;
 	printf("adsp: %u: no fw/%s in the small image nor on the root: put the phone's /vendor/firmware_mnt/image/%s into "
 	    "fw-audio/ and run SYSTEM=1 userland/build.sh (or ADSP=1, for the small image)\n", step, name, name);
 	return NULL;
@@ -1057,7 +1070,12 @@ image_file(const char *name, uint64_t *size)
 
 
 #define MDT_HASH(flags)         (((flags) >> 24 & 7) == 2)
-#define MAX_SEGMENTS            48
+/* The most program headers an .mdt may have, and the files adsp.b00.. it names are the headers'
+ * own indices (b00 being the header's 1876 bytes, b55 and the hash's b56 having no file to read).
+ * 48 was the POCO's; this phone's adsp.mdt has 57 -- 55 to load from 0x9df00000 to 0xa3180000,
+ * a hash table of 6488 bytes in the 57th (52 + 32 * 57 + 6488 = 8364, its own size) -- and with
+ * 48 it was read, found whole and then refused as a header: the 20:02 run's step 2. */
+#define MAX_SEGMENTS            64
 
 struct elf_segment {
 	uint32_t type, offset, vaddr, paddr, file_size, memory_size, flags, align;
@@ -1117,8 +1135,9 @@ step_firmware(void)
 	image.header_size = size;
 	count = size >= 52 + 2 * 32 ? header[44] | header[45] << 8 : 0;
 	if (memcmp(header, "\177ELF\1", 5) != 0 || count < 3 || count > MAX_SEGMENTS || 52 + 32 * count > size || size > PAGE_SIZE) {
-		printf("adsp: %u: fw/adsp.mdt is not such a header (%02x %02x %02x %02x, %u segments, %llu bytes)\n", step, header[0],
-		    header[1], header[2], header[3], count, size);
+		printf("adsp: %u: fw/adsp.mdt is not a header of this kind (%02x %02x %02x %02x, %u segments of at most %u, %llu "
+		    "bytes of a page's %u)\n", step, header[0], header[1], header[2], header[3], count, MAX_SEGMENTS, size,
+		    PAGE_SIZE);
 		goto fail;
 	}
 	for (uint32_t i = 0; i < count; i++) {
@@ -1169,8 +1188,9 @@ step_firmware(void)
 	image.header_size = size;
 	image.size = ((highest + 0xfff) & ~0xfffu) - ADSP_MEMORY;
 	printf("adsp: %u: the image is whole (%s): a header of %llu bytes (%u of hashes), %u segments, %llu bytes of files, %#x "
-	    "bytes of the DSP's %#x from %#x\n", step, from_root ? "from /fw on the root" : "from the small image", size, hashes,
-	    image.segments, files, image.size, ADSP_MEMORY_SIZE, ADSP_MEMORY);
+	    "bytes of the DSP's %#x from %#x\n", step,
+	    image_disk == 0 ? "fw/ of the system image" : "fw/ of the small image", size, hashes, image.segments, files,
+	    image.size, ADSP_MEMORY_SIZE, ADSP_MEMORY);
 	return true;
 fail:
 	image_forget();
@@ -3201,6 +3221,28 @@ redwood_adsp_init(void)
 	PE_parse_boot_argn("adsp_step", &last_step, sizeof(last_step));
 	if (last_step == 0 && (!PE_parse_boot_argn("adsp", &on, sizeof(on)) || on != 1)) {
 		return;
+	}
+	/* The Ace 5's audio DSP is not the POCO's, and the port is half done. Derived from its own device
+	 * tree and proved by the 19:38 run: the shared memory at 0x81d00000 (2 MB, smem_region@81d00000),
+	 * our partition of it at 0x81e9f000 (0x60000), the DSP's processor 2 in it, the mailbox at
+	 * 0x406000 with client 3, GLINK's descriptor item 478 and our queue 479. Not yet derived: what
+	 * the DSP answers to once it runs (GLINK queue 480, SMP2P item 443 -- it has not run), the
+	 * TrustZone id this SoC gives the ADSP, and its firmware's segments. Steps 1 and 2 only read; from
+	 * step 3 on the sequence writes into what may not be the DSP, so that still needs adsp_force=1. */
+	{
+		uint32_t force = 0;
+		if (last_step > 2 && !(PE_parse_boot_argn("adsp_force", &force, sizeof(force)) && force)) {
+			printf("adsp: steps 3 and up write into this phone's audio DSP with numbers re-derived only as far as step 2 "
+			    "(shared memory and mailbox known; what the DSP answers to, its TrustZone id and its firmware's "
+			    "segments not). Refusing, so that adsp=1 cannot hang the boot; adsp_force=1 overrides.\n");
+			return;
+		}
+		if (force) {
+			printf("adsp: adsp_force=1: running the whole sequence, steps 3 and up against hardware not yet derived for "
+			    "this phone -- expect a hang\n");
+		} else {
+			printf("adsp: steps 1 and 2 only: reading the shared memory, the mailbox and the firmware\n");
+		}
 	}
 	if (pe_arm_get_soc_base_phys() != REDWOOD_SOC_BASE) {
 		printf("adsp: adsp=1 and adsp_step=N are for the phone's audio DSP, and this is not the phone\n");

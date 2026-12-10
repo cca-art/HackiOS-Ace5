@@ -125,11 +125,20 @@ SILEO_BIN="chmod cp mkdir mv rm"
 # (libredwood-tweaks is the tweak loader of the package manager's prefix, src/inject_tweaks.c: in
 # SpringBoard the library above opens it, here it is named for the programs that have no library of
 # ours -- Settings, where a tweak's own pane belongs. Add a program's name to have tweaks in it.)
+# Everything in INJECT becomes etc/inject.conf, line by line, and init hands that file to the
+# kernel whole -- so no comments may live inside the value: they would be parsed as a library name
+# and, worse, count against the kernel's 512-byte conf buffer and truncate the real entries. The
+# block below is 415 bytes with the two tweak lines in it.
+#
+# The tweak loader used to be named for Preferences alone (SpringBoard gets it from inject_sb).
+# Everything else that could have said what its exception was -- the eleven processes of the
+# 18 November run -- had no loader in it, so RedwoodExc.dylib sat in the prefix unopened.
 INJECT=${INJECT-"/redwood/lib/libredwood.dylib backboardd containermanagerd containermanagerd_system
 /redwood/lib/libredwood-sb.dylib SpringBoard
 /redwood/lib/libredwood-media.dylib mediaserverd
 /redwood/lib/libredwood-app.dylib Sileo
-/redwood/lib/libredwood-tweaks.dylib Preferences"}
+/redwood/lib/libredwood-tweaks.dylib Preferences MobileMail Music AppleTV Podcasts Photos
+/redwood/lib/libredwood-tweaks.dylib MobileSafari MobileCal AppStore MobileSMS MobileNotes Shortcuts Health"}
 # STOREFRONT=1: and a library of ours inside appstored as well (src/inject_store.c). It is not in the
 # list above because it changes what the daemon believes: AMS's account is made to answer with the
 # storefront Apple's bag server returned for this device, which is how the App Store is asked whether
@@ -290,7 +299,8 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 		# our library for inside stock iOS programs (the jobs in INJECT are started with it)
 		$DYN -dynamiclib -install_name /redwood/lib/libredwood.dylib -framework CoreFoundation -framework IOKit -lobjc \
 			-o obj/libredwood.dylib src/inject.c
-		$DYN -dynamiclib -install_name /redwood/lib/libredwood-sb.dylib -framework CoreFoundation -framework IOKit -lobjc \
+		$DYN -dynamiclib -install_name /redwood/lib/libredwood-sb.dylib -framework CoreFoundation -framework IOKit \
+			-framework UIKit -lobjc \
 			-o obj/libredwood-sb.dylib src/inject_sb.c
 		# ... the tweak loader of the package manager's prefix (src/inject_tweaks.c): it goes into a
 		# program either as the one library the kernel inserts or opened by a library of ours
@@ -592,9 +602,27 @@ done
 # ... and with ADSP=1 the image of the audio DSP, from the same place into ../fw-audio (bsd/dev/redwood_adsp.c):
 # adsp.mdt and adsp.b02 to adsp.b36, 20 MB. Only when asked for: beside GL=1 the payload would be more than the 64 MB
 # the loader takes.
+# The audio DSP's firmware is 41 MB of the vendor's code and is not in the tree file by file; it
+# rides along as one archive (fw-audio.zip, beside the source) and is unpacked here when asked for.
+if [ -n "$ADSP" ] && [ ! -f ../fw-audio/adsp.mdt ] && [ -f ../fw-audio.zip ]; then
+	rm -rf ../.fw-unpack ../fw-audio
+	mkdir -p ../.fw-unpack
+	( cd ../.fw-unpack && unzip -q -o ../fw-audio.zip ) 2>/dev/null
+	if [ -d ../.fw-unpack/fw ]; then
+		mv ../.fw-unpack/fw ../fw-audio
+		echo "build.sh: fw-audio.zip unpacked: $(ls ../fw-audio | wc -l) files, the audio DSP's image"
+	fi
+	rm -rf ../.fw-unpack
+fi
 if [ -n "$ADSP" ] && [ -f ../fw-audio/adsp.mdt ]; then
 	mkdir -p root/fw
-	install -m 0644 ../fw-audio/adsp.mdt ../fw-audio/adsp.b0[2-9] ../fw-audio/adsp.b[1-9][0-9] root/fw/
+	# every segment the header names: b00 and b01 too (the first loadable one is b01 on this
+	# SoC), so the pattern is two digits from 00 up, not 02 up
+	install -m 0644 ../fw-audio/adsp.mdt ../fw-audio/adsp.b[0-9][0-9] root/fw/
+	# the directory only existed for this: prepare-gpu-system.py refuses to run while optional
+	# system content sits beside the source ("use userland/build.sh to include it"), and these
+	# 41 MB are now in root/fw where they belong
+	[ -f ../fw-audio.zip ] && rm -rf ../fw-audio
 fi
 # Firmware that is not there is otherwise silent at build time and speaks only much later, deep in a
 # device log -- "adreno: THE GPU IS NOT STARTED: the small image has no fw/a660_gmu.bin" cost a phone
@@ -629,7 +657,10 @@ done
 [ -d root/lib/RedwoodAudio.driver ] && ln -s /redwood/lib/RedwoodAudio.driver root/hal/RedwoodAudio.driver
 # the image: zlib where it saves room (a small file whole in its attribute, as Apple keeps them); fw/
 # as it is, which the kernel's drivers use where it lies in memory (bsd/dev/redwood_image.c)
-python3 ../tools/apfs/mkapfs.py -z --plain fw -o root.apfs redwood=root | tail -1
+# fw/ is stored compressed now, not "--plain": the audio DSP's image is 41 MB and a payload with it
+	# stored as it lies would not load (fastboot: "cannot load", at 67 MB). redwood_image.c reads a
+	# compressed file out once through apfs_lib, which is what the drivers do anyway.
+	python3 ../tools/apfs/mkapfs.py -z -o root.apfs redwood=root | tail -1
 [ -z "$CHECK" ] || ../tools/apfs/check-image.sh root.apfs redwood=root
 
 # --- the RAM part of a boot off the flash: FLASHBOOT=1 -> flashboot.apfs --------------------------------

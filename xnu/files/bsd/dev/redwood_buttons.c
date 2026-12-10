@@ -4,9 +4,16 @@
  * every address below belongs to this phone.
  *
  * None of the three is a pin of the SoC. They are inputs of two of the power management chips:
- *   power        KPDPWR_N of the power-on block ("PON") of the PMK8350
+ *   power        KPDPWR_N of the power-on block ("PON") of the PMK8550 (PMIC slave 0, 0x1300)
  *   volume down  RESIN_N of the same block
- *   volume up    GPIO6 of the PM7325, pulled up; the key pulls it low
+ *   volume up    GPIO6 of the PM8550 (PMIC slave 1, 0x8d00), pulled up; the key pulls it low
+ * The Ace 5's own device tree says so, twice over: pon_hlos@1300/resin has linux,code 0x73
+ * (KEY_VOLUMEDOWN, 115) and gpio_keys/vol_up has linux,code 0x72 (KEY_VOLUMEUP, 114) with
+ * gpios = <&pm8550_gpios 6 GPIO_ACTIVE_LOW>, whose pinctrl node (key_vol_up_default, pins =
+ * "gpio6") is bias-pull-up and input-enable. This file had it the other way round for a while --
+ * the POCO it was written for wires RESIN to volume up -- and the 20:02 run showed the cost: the
+ * volume-down key came out as "volume up PRESSED" while the GPIO it looked at (peripheral 0x88,
+ * GPIO1: an input pulled down, on no key at all) never moved. Swapped back here.
  * Both chips sit on the SPMI bus (slaves 0 and 1), and the way to that bus is the SoC's "PMIC
  * arbiter": it owns the bus and gives each of the systems on the chip (this one, the modem, the
  * always-on processor, TrustZone...) a set of registers per PMIC peripheral -- a "channel" -- to
@@ -93,11 +100,8 @@ wr(vm_offset_t address, uint32_t value)
 
 /* ---- the PMIC arbiter ---------------------------------------------------------------------------- */
 
-#define ARB_CORE_PHYS_GIULIA    0x0c400000UL    /* Ace 5 (SM8650): "core" */
-#define ARB_CNFG_PHYS_GIULIA    0x0c42d000UL    /* ... "cnfg" */
-#define ARB_OBSERVER_PHYS_GIULIA 0x0c440000UL   /* ... "obsrvr" */
 #define ARB_CORE_PHYS           0x0c440000UL    /* "core": the version, and which peripheral each channel is */
-#define ARB_CORE_SIZE           0x1100UL
+#define ARB_CORE_SIZE           0x3000UL        /* version 7 reads its APID map at core + 0x2000 (+ 4*apid) */
 #define ARB_CNFG_PHYS           0x0c40a000UL    /* "cnfg": which system owns each channel */
 #define ARB_CNFG_SIZE           0x1000UL
 #define ARB_OBSERVER_PHYS       0x0e600000UL    /* "obsrvr": 0x10000 per system, 0x80 per channel in it */
@@ -111,19 +115,23 @@ wr(vm_offset_t address, uint32_t value)
 #define ARB_CHANNEL(n)          (0x900 + 4 * (n))       /* core: [19:8] slave and peripheral, [24] interrupts go to the owner */
 #define ARB_CHANNEL_INTERRUPTS  (1u << 24)
 #define ARB_OWNER(n)            (0x700 + 4 * (n))       /* cnfg: [2:0] the system that may write through channel n */
-#define ARB_MAX_CHANNELS        1024
-/* Version 7 moved the tables: the mapping table from 0x900 to 0x2000 of "core", the ownership
- * table from 0x700 of "cnfg" to 0 of it, and the observer channels from 0x80 apart at 0x10000
- * per system to 0x20 apart at 0x8000 per system (Linux drivers/spmi/spmi-pmic-arb.c, v7). */
-#define ARB_CHANNEL_V7(n)       (0x2000 + 4 * (n))
-#define ARB_OWNER_V7(n)         (0 + 4 * (n))
-#define ARB_OBSERVER_V7(e, n)   (0x8000UL * (e) + 0x20UL * (n))
+#define ARB_MAX_CHANNELS        1024            /* version 7 allows 1024 APIDs; SM8650 has 896 and the
+                                                 * power-on block is not among the first 512 */
+/* another SoC: the arbiter and its PMICs are at other addresses; the boot arguments say where */
+static uint32_t arb_core_phys = (uint32_t)ARB_CORE_PHYS;
+static uint32_t arb_cnfg_phys = (uint32_t)ARB_CNFG_PHYS;
+static uint32_t arb_observer_phys = (uint32_t)ARB_OBSERVER_PHYS;
+static uint32_t pon_id_override = 0x013, pin_id_override = 0x18d;
+/* Arbiter version 7 (SM8650 and later) moves the APID map and the observer offsets:
+ *   map     core + 0x2000 + 4*apid      (version 5: core + 0x900 + 4*channel)
+ *   owner   cnfg + 4*apid               (version 5: cnfg + 0x700 + 4*channel)
+ *   obs     obsrvr + 0x8000*ee + 0x20*apid  (version 5: 0x10000*ee + 0x80*channel)
+ * Linux drivers/spmi/spmi-pmic-arb.c, pmic_arb_offset_v7 / _pmic_arb_init_apid_v7. */
+static int arb_v7;
+/* The volume-up pin's polarity: the POCO's key pulls the pin low against a pull-up, SM8650's pulls it
+ * high against a pull-down. Boot-arg btn_pin_high=1 says which one this phone is. */
+static int btn_pin_high;
 
-#define ARB_CHNLS_PHYS_GIULIA   0x0c500000UL    /* "chnls": the write channels, 0x1000 per APID on v7 */
-#define ARB_CHNLS_SIZE          0x400000UL
-#define CHANNEL_WDATA0          0x10
-#define CHANNEL_WDATA1          0x14
-#define COMMAND_WRITE           (0u << 27)      /* "extended register write long"; [11:4] register, [2:0] bytes - 1 */
 #define OBSERVER_COMMAND        0x00
 #define OBSERVER_STATUS         0x08
 #define OBSERVER_DATA0          0x18            /* the bytes read, the first in the lowest byte */
@@ -135,13 +143,7 @@ wr(vm_offset_t address, uint32_t value)
 #define COMMAND_READ            (1u << 27)      /* "extended register read long"; [11:4] register, [2:0] bytes - 1 */
 #define READ_TIMEOUT_US         2000            /* a read takes some tens of microseconds */
 
-static vm_offset_t arb_core, arb_cnfg, arb_observer, arb_chnls;
-static bool arb_v7;                     /* the arbiter is version 7 or newer: its tables sit elsewhere */
-/* The level the pin had when the driver first looked at it: the key at rest. The polarity is
- * taken from what the pin does rather than from the pull value, because the meaning of those
- * values is not the same on every PMIC family (the POCO's pin is a pull-up, the Ace 5's a
- * pull-down until the driver turns a pull-up on). A press is then any other level. */
-static bool volume_up_released_level;
+static vm_offset_t arb_core, arb_cnfg, arb_observer;
 
 /*
  * One transfer at a time through the arbiter for this system, whoever asks (the flashlight's
@@ -169,8 +171,8 @@ struct peripheral {
 	uint16_t        channel;
 	bool            found;
 };
-static struct peripheral pon = { .name = "the PMK8350's power-on block", .id = 0x013 };          /* registers 0x1300 of slave 0 */
-static struct peripheral pin = { .name = "GPIO6 of the PM7325", .id = 0x18d };                   /* registers 0x8d00 of slave 1 */
+static struct peripheral pon = { .name = "the PMK8550's power-on block", .id = 0x013 };          /* registers 0x1300 of slave 0 */
+static struct peripheral pin = { .name = "GPIO6 of the PM8550", .id = 0x18d };                   /* registers 0x8d00 of slave 1 */
 
 /* How the reads have gone: said once a minute. */
 static struct {
@@ -184,8 +186,9 @@ static struct {
 static const char *
 spmi_read(const struct peripheral *p, uint8_t reg, uint8_t *bytes, uint32_t count)
 {
-	vm_offset_t channel = arb_observer + (arb_v7 ? ARB_OBSERVER_V7(ARB_SYSTEM, p->channel) :
-	    0x10000UL * ARB_SYSTEM + 0x80UL * p->channel);
+	vm_offset_t channel = arb_v7
+	    ? arb_observer + 0x8000UL * ARB_SYSTEM + 0x20UL * p->channel
+	    : arb_observer + 0x10000UL * ARB_SYSTEM + 0x80UL * p->channel;
 	uint64_t start = mach_absolute_time(), now, interval, taken;
 	uint32_t status, data[2];
 	const char *problem = NULL;
@@ -228,42 +231,6 @@ spmi_read(const struct peripheral *p, uint8_t reg, uint8_t *bytes, uint32_t coun
 }
 
 /*
- * Write one register of a peripheral, through the arbiter's write channel for it. Only the GPIO's
- * pull configuration is written with this (see pin_input), and only when boot-arg buttons_pullup=1
- * asks for it: nothing else in this driver writes to a PMIC.
- */
-static const char *
-spmi_write(const struct peripheral *p, uint8_t reg, uint8_t value)
-{
-	vm_offset_t channel;
-	uint64_t start = mach_absolute_time(), now, interval;
-	uint32_t status;
-	const char *problem = NULL;
-
-	if (arb_chnls == 0) {
-		return "no write channels mapped";
-	}
-	channel = arb_chnls + (arb_v7 ? 0x1000UL * p->channel : 0x10000UL * p->channel);
-	nanoseconds_to_absolutetime(READ_TIMEOUT_US * (uint64_t)NSEC_PER_USEC, &interval);
-	redwood_spmi_lock();
-	wr(channel + CHANNEL_WDATA0, value);
-	wr(channel + OBSERVER_COMMAND, COMMAND_WRITE | (uint32_t)reg << 4);
-	do {
-		status = rd(channel + OBSERVER_STATUS);
-		now = mach_absolute_time();
-	} while (!(status & STATUS_DONE) && now - start < interval);
-	redwood_spmi_unlock();
-	if (!(status & STATUS_DONE)) {
-		problem = "no answer from the arbiter (write)";
-	} else if (status & STATUS_DENIED) {
-		problem = "the arbiter refuses the write";
-	} else if (status & STATUS_FAILURE) {
-		problem = "the write failed";
-	}
-	return problem;
-}
-
-/*
  * Which channel is that peripheral's. Several can be: one per system that may write to it. As
  * Linux chooses: the first, unless a later one is ours to write through.
  */
@@ -271,12 +238,12 @@ static void
 find_channel(struct peripheral *p, uint32_t channels)
 {
 	for (uint32_t n = 0; n < channels; n++) {
-		uint32_t map = rd(arb_core + (arb_v7 ? ARB_CHANNEL_V7(n) : ARB_CHANNEL(n))), owner;
+		uint32_t map = rd(arb_core + (arb_v7 ? 0x2000UL + 4UL * n : ARB_CHANNEL(n))), owner;
 
 		if (map == 0 || ((map >> 8) & 0xfff) != p->id) {
 			continue;
 		}
-		owner = rd(arb_cnfg + (arb_v7 ? ARB_OWNER_V7(n) : ARB_OWNER(n))) & 7;
+		owner = rd(arb_cnfg + (arb_v7 ? 4UL * n : ARB_OWNER(n))) & 7;
 		printf("buttons: channel %u is %s (%#x); written by system %u%s\n", n, p->name, map, owner,
 		    (map & ARB_CHANNEL_INTERRUPTS) ? ", which also gets its interrupts" : "");
 		if (!p->found || owner == ARB_SYSTEM) {
@@ -312,13 +279,10 @@ find_channel(struct peripheral *p, uint32_t channels)
 #define GPIO_TYPE               0x10
 #define GPIO_SUBTYPE_LV         0x10
 #define GPIO_SUBTYPE_MV_VIN3    0x13            /* 0x10 to 0x13: one layout */
-#define GPIO_LEVEL              0x01            /* in the status: this pin's level */
-/* Each pin of a PMIC's GPIO block is a peripheral of its own (base + pin - 1), so a pin's
- * registers are the same few offsets within its peripheral: 0x40 mode, 0x41 supply, 0x42 pull,
- * 0x46 enable, and 0x10 the status whose bit 0 is that pin's level. */
+#define GPIO_LEVEL              0x01            /* in the status */
 #define GPIO_REG_MODE           0x40            /* [1:0]: 0 input, 1 output, 2 both, 3 analog */
 #define GPIO_REG_SUPPLY         0x41
-#define GPIO_REG_PULL           0x42            /* [2:0]: 0 to 3 up, 4 down, 5 none */
+#define GPIO_REG_PULL           0x42            /* [2:0]: 0 to 3 up (30, 1.5, 31.5 uA, 1.5 with a boost), 4 down, 5 none */
 #define GPIO_REG_ENABLE         0x46            /* [7] */
 
 #define POLL_MS                 16
@@ -406,7 +370,7 @@ buttons_poll(void)
 	if (volume_up.usable) {
 		problem = spmi_read(&pin, REG_RT_STATUS, &status, 1);
 		if (problem == NULL) {
-			button_look(&volume_up, ((status & GPIO_LEVEL) != 0) != volume_up_released_level);
+			button_look(&volume_up, btn_pin_high ? (status & GPIO_LEVEL) : !(status & GPIO_LEVEL));
 		} else if (said < 8) {
 			said++;
 			printf("buttons: reading %s: %s\n", pin.name, problem);
@@ -471,11 +435,10 @@ pin_input(void)
 	const char *problem;
 	uint8_t c[8], status = 0;
 	unsigned mode, pull;
-	uint32_t ask = 0;
+	unsigned base = (pin.id & 0xff) << 8;
 
-	PE_parse_boot_argn("buttons_pullup", &ask, sizeof(ask));
-
-	printf("buttons: next: read the setup and the level of %s (registers 0x8d40 to 0x8d47, 0x8d10)\n", pin.name);
+	printf("buttons: next: read the setup and the level of %s (registers %#x..%#x, %#x)\n", pin.name, base + GPIO_REG_MODE,
+	    base + GPIO_REG_MODE + 7, base + REG_RT_STATUS);
 	problem = spmi_read(&pin, GPIO_REG_MODE, c, 8);
 	if (problem == NULL) {
 		problem = spmi_read(&pin, REG_RT_STATUS, &status, 1);
@@ -486,76 +449,21 @@ pin_input(void)
 	}
 	mode = c[0] & 3;
 	pull = c[GPIO_REG_PULL - GPIO_REG_MODE] & 7;
-	printf("buttons: volume up's pin: mode %u (%s), supply %u, pull %u (%s), %s; registers 0x40.. = %02x %02x %02x %02x %02x %02x "
+	printf("buttons: volume up's pin: mode %u (%s), supply %u, pull %u (%s), %s; registers %#x.. = %02x %02x %02x %02x %02x %02x "
 	    "%02x %02x; level %s\n", mode, mode == 0 ? "input" : mode == 1 ? "output" : mode == 2 ? "input and output" : "analog",
 	    c[GPIO_REG_SUPPLY - GPIO_REG_MODE] & 7, pull, pull < 4 ? "up" : pull == 4 ? "down" : "none",
-	    (c[GPIO_REG_ENABLE - GPIO_REG_MODE] & 0x80) ? "enabled" : "DISABLED", c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7],
-	    (status & GPIO_LEVEL) ? (pull == 4 ? "high (HELD: pulled down)" : "high (released)") :
-	    (pull == 4 ? "low (released)" : "LOW (HELD: pulled up)"));
-	if (mode != 0 || (pull > 4 && !ask) || (!(c[GPIO_REG_ENABLE - GPIO_REG_MODE] & 0x80) && !ask)) {
-		printf("buttons: volume up's pin is not an enabled input with a pull-up or a pull-down. Making it one is "
-		    "a write to the PMIC, which this driver does not do: volume up is left alone\n");
+	    (c[GPIO_REG_ENABLE - GPIO_REG_MODE] & 0x80) ? "enabled" : "DISABLED", base + GPIO_REG_MODE, c[0], c[1], c[2], c[3],
+	    c[4], c[5], c[6], c[7],
+	    (status & GPIO_LEVEL) ? (btn_pin_high ? "high (held)" : "high (released)")
+	                          : (btn_pin_high ? "LOW (released)" : "LOW (held)"));
+	/* a pull-up means the key pulls the pin low; a pull-down (or none) means it pulls it high */
+	if (mode != 0 || !(c[GPIO_REG_ENABLE - GPIO_REG_MODE] & 0x80) || (!btn_pin_high && pull >= 4)) {
+		printf("buttons: volume up's pin is not an enabled input the way this phone wires it "
+		    "(mode %u, pull %u, btn_pin_high=%d): volume up is left alone\n", mode, pull, btn_pin_high);
 		return;
 	}
-	{
-		/* The PMIC's pins come up with no pull of their own; Android's pinctrl sets them, and this
-		 * driver is told to (buttons_pullup=1) because without a pull the key reads the same
-		 * level whether it is pressed or not (the device tree's gpio-keys says active low). */
-		if (ask) {      /* the pull is left to be set below, from buttons_pullup=1 */
-			/* The values 0..3 are "up" on the PM7325; another family may lay them out for itself,
-			 * so try each and keep the pull value that reads high (the key's rest level, the device
-			 * tree calling it active low). */
-			unsigned chosen = 7;
-			const char *supply_write;
-
-			/* The device tree's pinctrl state is "function normal, input-enable, bias-pull-up,
-			 * power-source 1", and this PMIC comes up with its pins disabled: set the same, then
-			 * the pin's level follows the key. */
-			printf("buttons: enable the pin as an input: %s\n",
-			    spmi_write(&pin, GPIO_REG_MODE, 0) ? "failed" : "mode written");
-			printf("buttons: enable the pin as an input: %s\n",
-			    spmi_write(&pin, GPIO_REG_ENABLE, 0x80) ? "failed" : "enable written");
-
-			/* The device tree's power-source is <1>: the pin's input buffer tracks the pad only
-			 * with that supply selected, and this PMIC comes up with 0 there. */
-			supply_write = spmi_write(&pin, GPIO_REG_SUPPLY, 1);
-			printf("buttons: the pin's supply set to 1: %s\n", supply_write ? supply_write : "written");
-
-			for (uint8_t value = 0; value <= 5; value++) {
-				uint8_t after = 0;
-
-				if (spmi_write(&pin, GPIO_REG_PULL, value) != NULL) {
-					continue;
-				}
-				if (spmi_read(&pin, GPIO_REG_PULL, &after, 1) != NULL) {
-					continue;
-				}
-				if (spmi_read(&pin, REG_RT_STATUS, &status, 1) != NULL) {
-					continue;
-				}
-				printf("buttons: pull %u reads back %u, level %s\n", value, after & 7,
-				    (status & GPIO_LEVEL) ? "high" : "low");
-				if ((status & GPIO_LEVEL) && chosen == 7) {
-					chosen = value;         /* the pull value that reads high: keep it */
-					pull = after & 7;
-				}
-			}
-			printf("buttons: the pull value that reads high: %u\n", chosen);
-			if (chosen != 7) {
-				/* The loop leaves the last value it tried written; put the chosen one back and
-				 * take the level from the pin as it then is: the key at rest. */
-				spmi_write(&pin, GPIO_REG_PULL, (uint8_t)chosen);
-				if (spmi_read(&pin, REG_RT_STATUS, &status, 1) == NULL) {
-					printf("buttons: the chosen pull is back (%u), level %s\n", chosen,
-					    (status & GPIO_LEVEL) ? "high (released)" : "low");
-				}
-				pull = chosen;
-			}
-		}
-	}
 	volume_up.usable = true;
-	volume_up_released_level = (status & GPIO_LEVEL) != 0;
-	volume_up.last = false;                 /* at rest, as the level just read says */
+	volume_up.last = btn_pin_high ? (status & GPIO_LEVEL) : !(status & GPIO_LEVEL);
 }
 
 static void
@@ -574,38 +482,33 @@ buttons_thread(void *parameter, __unused wait_result_t result)
 	uint32_t steps = (uint32_t)(uintptr_t)parameter, version, channels;
 	bool pon_known, pin_known;
 
-	printf("buttons: step 1: map the PMIC arbiter (%#lx, %#lx, %#lx) and read its version\n", ARB_CORE_PHYS, ARB_CNFG_PHYS,
-	    ARB_OBSERVER_PHYS);
-	arb_core = ml_io_map(ARB_CORE_PHYS, ARB_CORE_SIZE);
-	arb_cnfg = ml_io_map(ARB_CNFG_PHYS, ARB_CNFG_SIZE);
-	arb_observer = ml_io_map(ARB_OBSERVER_PHYS, ARB_OBSERVER_SIZE);
+	PE_parse_boot_argn("spmi_core", &arb_core_phys, sizeof(arb_core_phys));
+	PE_parse_boot_argn("spmi_cnfg", &arb_cnfg_phys, sizeof(arb_cnfg_phys));
+	PE_parse_boot_argn("spmi_obsrvr", &arb_observer_phys, sizeof(arb_observer_phys));
+	PE_parse_boot_argn("btn_pon_id", &pon_id_override, sizeof(pon_id_override));
+	PE_parse_boot_argn("btn_pin_id", &pin_id_override, sizeof(pin_id_override));
+	{
+		uint32_t high = 0;
+		if (PE_parse_boot_argn("btn_pin_high", &high, sizeof(high)) && high) {
+			btn_pin_high = 1;
+		}
+	}
+	pon.id = (uint16_t)pon_id_override;
+	pin.id = (uint16_t)pin_id_override;
+	printf("buttons: step 1: map the PMIC arbiter (%#x, %#x, %#x) and read its version\n",
+	    arb_core_phys, arb_cnfg_phys, arb_observer_phys);
+	arb_core = ml_io_map(arb_core_phys, ARB_CORE_SIZE);
+	arb_cnfg = ml_io_map(arb_cnfg_phys, ARB_CNFG_SIZE);
+	arb_observer = ml_io_map(arb_observer_phys, ARB_OBSERVER_SIZE);
 	version = rd(arb_core + ARB_VERSION);
-	if (version < ARB_VERSION_5 || version > 0x8fffffffu) {
-		/* Not this phone's arbiter: try the Ace 5's (SM8650), whose three regions sit here. */
-		printf("buttons: no arbiter at %#lx (read %#x); trying %#lx\n", ARB_CORE_PHYS, version,
-		    ARB_CORE_PHYS_GIULIA);
-		arb_core = ml_io_map(ARB_CORE_PHYS_GIULIA, ARB_CORE_SIZE);
-		arb_cnfg = ml_io_map(ARB_CNFG_PHYS_GIULIA, ARB_CNFG_SIZE);
-		arb_observer = ml_io_map(ARB_OBSERVER_PHYS_GIULIA, ARB_OBSERVER_SIZE);
-		arb_chnls = ml_io_map(ARB_CHNLS_PHYS_GIULIA, ARB_CHNLS_SIZE);
-		version = rd(arb_core + ARB_VERSION);
-	}
 	channels = rd(arb_core + ARB_FEATURES) & 0x7ff;
-	if (arb_v7) {
-		/* Version 7 splits the APIDs between the two SPMI buses: the second bus's count is the
-		 * next register, and its APIDs start where the first bus's end (Linux pmic_arb_init_apid_v7). */
-		uint32_t channels_second = rd(arb_core + ARB_FEATURES + 4) & 0x7ff;
-		printf("buttons: the second SPMI bus has %u peripherals\n", channels_second);
-		channels += channels_second;
-	}
 	printf("buttons: PMIC arbiter version %#x, %u channels\n", version, channels);
-	if (version < ARB_VERSION_5) {
-		printf("buttons: the arbiter is older than version 5: no buttons\n");
+	arb_v7 = version >= ARB_VERSION_7;
+	if (version < ARB_VERSION_5 || version >= 0x80000000u) {
+		printf("buttons: this driver knows arbiter versions 5 to 7 only (saw %#x): no buttons\n", version);
 		goto out;
 	}
-	if (version >= ARB_VERSION_7) {
-		arb_v7 = true;
-	}
+	printf("buttons: arbiter layout in use: version %s\n", arb_v7 ? "7" : "5");
 	if (channels == 0 || channels > ARB_MAX_CHANNELS) {
 		channels = ARB_MAX_CHANNELS;
 	}
@@ -613,47 +516,29 @@ buttons_thread(void *parameter, __unused wait_result_t result)
 		goto out;
 	}
 
-	if (arb_v7) {
-		/* Ace 5: both keys' inputs belong to the PMK8550 (slave 0): the PON at 0x1300, and the
-		 * volume-up key on its GPIO6 (pinctrl@b800, peripheral 0xb8). */
-		pon.name = "the PMK8550's power-on block";
-		/* Volume up is GPIO6 of the PM8550 (slave 1, pinctrl@8800): PPID = slave << 8 | 0x88. */
-		pin.name = "GPIO6 of the PM8550";
-		pin.id = 0x18d;         /* each pin of a block is its own peripheral: 0x88 + 6 - 1 */
-	}
 	printf("buttons: step 2: look through the arbiter's table for the channels of the two peripherals\n");
+	if (arb_v7) {
+		/* what the APID map actually holds: a few raw entries, and how many are not zero */
+		uint32_t nz = 0, sl1 = 0, maxppid = 0;
+		for (uint32_t n = 0; n < channels; n++) {
+			uint32_t map = rd(arb_core + 0x2000UL + 4UL * n);
+			if (map == 0) continue;
+			nz++;
+			uint32_t ppid = (map >> 8) & 0xffff;
+			if (ppid > maxppid) maxppid = ppid;
+			if (ppid & 0xff00) sl1++;
+			/* compact: one line for every entry, apid:ppid */
+			printf("buttons: apid %u ppid %#x\n", n, ppid);
+		}
+		printf("buttons: the APID map has %u entries not zero of %u; %u with a slave above 0; highest ppid %#x\n",
+		    nz, channels, sl1, maxppid);
+	}
 	find_channel(&pon, channels);
 	find_channel(&pin, channels);
 	if (steps < 3) {
 		goto out;
 	}
 
-	{
-		uint32_t scan = 0;
-
-		/* buttons_scan=1: every GPIO of both PMICs, once a second, so that a key press shows
-		 * which pin it moves (the device tree's gpio-keys may not be this variant's). */
-		if (PE_parse_boot_argn("buttons_scan", &scan, sizeof(scan)) && scan) {
-			static struct peripheral gpio_blocks[2];
-			uint8_t levels[2];
-
-			gpio_blocks[0].name = "PMK8550 GPIOs";
-			gpio_blocks[0].id = 0x0b8;
-			gpio_blocks[1].name = "PM8550 GPIOs";
-			gpio_blocks[1].id = 0x188;
-			find_channel(&gpio_blocks[0], channels);
-			find_channel(&gpio_blocks[1], channels);
-			for (unsigned second = 0; second < 120; second++) {
-				for (unsigned i = 0; i < 2; i++) {
-					if (!gpio_blocks[i].found || spmi_read(&gpio_blocks[i], REG_RT_STATUS, &levels[i], 1) != NULL) {
-						levels[i] = 0xff;
-					}
-				}
-				printf("buttons-scan: %u: PMK8550 %02x, PM8550 %02x\n", second, levels[0], levels[1]);
-				delay_for_interval(1000, NSEC_PER_MSEC);
-			}
-		}
-	}
 	printf("buttons: step 3: the first transfers on the SPMI bus\n");
 	pon_known = identify(&pon, PON_TYPE, PON_SUBTYPE_HLOS, PON_SUBTYPE_HLOS);
 	pin_known = identify(&pin, GPIO_TYPE, GPIO_SUBTYPE_LV, GPIO_SUBTYPE_MV_VIN3);

@@ -1071,6 +1071,361 @@ load_tweaks(void)
 	}
 }
 
+
+/* ---- the Dynamic Island's pill ----------------------------------------------------------------------
+ *
+ * The real one is a 14 Pro feature: SpringBoard asks MobileGestalt whether this device has an island and
+ * draws it only if the answer is yes -- an answer this hardware cannot make true (booting with
+ * machine_model=iPhone15,2 made the kernel give up before it printed its second line). What can be done
+ * without that is the shape: a black rounded pill of the island's size over the status bar, in a window
+ * of our own above everything SpringBoard draws. It is decoration: nothing opens from it, no live
+ * activity appears in it, and it does not grow. island=0 in the kernel's boot arguments leaves it out;
+ * island_width / island_height / island_top (in pixels) move it.
+ */
+#define ISLAND_DEFAULT_WIDTH    312.0   /* 104 points: the 14 Pro's 126 on a narrower screen */
+#define ISLAND_DEFAULT_HEIGHT    90.0   /* 30 points */
+#define ISLAND_DEFAULT_TOP      30.0    /* 10 points */
+
+static id island_window;
+
+/* A tap on the pill locks the phone, which is what a real island cannot do either -- there the tap opens
+ * the live activity. Ours has no activity to open, and locking is the one thing this phone can actually
+ * do from there: the same call the lock screen's own idle timer makes. */
+static void
+island_tapped(id self, SEL _cmd, id recognizer)
+{
+	id manager = ((id (*)(id, SEL)) objc_msgSend)(objc_getClass("SBLockScreenManager"),
+	    sel_registerName("sharedInstanceIfExists"));
+	BOOL (*responds)(id, SEL, SEL) = (BOOL (*)(id, SEL, SEL)) objc_msgSend;
+
+	if (manager == nil) {
+		return;
+	}
+	/* iOS 16 does not answer to lockDeviceAnimated: (that selector took SpringBoard down with an
+	 * NSInvalidArgumentException and left the phone black); whatever this build does answer to is
+	 * asked for by name, and if none of them is there the tap does nothing rather than crash. */
+	if (responds(manager, sel_registerName("respondsToSelector:"), sel_registerName("lockDeviceAnimated:"))) {
+		((void (*)(id, SEL, BOOL)) objc_msgSend)(manager, sel_registerName("lockDeviceAnimated:"), YES);
+	} else if (responds(manager, sel_registerName("respondsToSelector:"), sel_registerName("lockDevice"))) {
+		((void (*)(id, SEL)) objc_msgSend)(manager, sel_registerName("lockDevice"));
+	} else if (responds(manager, sel_registerName("respondsToSelector:"), sel_registerName("_lockDeviceAnimated:"))) {
+		((void (*)(id, SEL, BOOL)) objc_msgSend)(manager, sel_registerName("_lockDeviceAnimated:"), YES);
+	} else {
+		say("redwood: island: SBLockScreenManager has no lock method this build answers to\n");
+	}
+}
+
+static double
+boot_double(const char *name, double fallback)
+{
+	char args[1024] = "", pattern[64];
+	size_t size = sizeof(args) - 1;
+	const char *at;
+	double value = 0;
+
+	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
+		return fallback;
+	}
+	snprintf(pattern, sizeof(pattern), "%s=", name);
+	if ((at = strstr(args, pattern)) == NULL) {
+		return fallback;
+	}
+	if (at != args && at[-1] != ' ') {
+		return fallback;
+	}
+	if (sscanf(at + strlen(pattern), "%lf", &value) != 1 || value <= 0) {
+		return fallback;
+	}
+	return value;
+}
+
+static bool
+boot_flag(const char *name)
+{
+	char args[1024] = "", pattern[64], *at;
+	size_t size = sizeof(args) - 1;
+
+	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
+		return false;
+	}
+	snprintf(pattern, sizeof(pattern), "%s=", name);
+	if ((at = strstr(args, pattern)) == NULL) {
+		return false;
+	}
+	return at == args || at[-1] == ' ';
+}
+
+typedef struct { double x, y, width, height; } redwood_rect;
+
+static void
+island_install(void)
+{
+	id (*send_id)(id, SEL) = (id (*)(id, SEL)) objc_msgSend;
+	void (*send_void_id)(id, SEL, id) = (void (*)(id, SEL, id)) objc_msgSend;
+	void (*send_void_bool)(id, SEL, BOOL) = (void (*)(id, SEL, BOOL)) objc_msgSend;
+	void (*send_void_double)(id, SEL, double) = (void (*)(id, SEL, double)) objc_msgSend;
+	id (*send_id_rect)(id, SEL, redwood_rect) = (id (*)(id, SEL, redwood_rect)) objc_msgSend;
+	redwood_rect (*send_rect)(id, SEL) = (redwood_rect (*)(id, SEL)) objc_msgSend;
+
+	Class UIWindowClass = objc_getClass("UIWindow");
+	Class UIViewClass = objc_getClass("UIView");
+	Class UIColorClass = objc_getClass("UIColor");
+	Class UIScreenClass = objc_getClass("UIScreen");
+	Class UIApplicationClass = objc_getClass("UIApplication");
+
+	if (UIWindowClass == Nil || UIViewClass == Nil || UIColorClass == Nil ||
+	    UIScreenClass == Nil || UIApplicationClass == Nil) {
+		say("redwood: island: no UIKit\n");
+		return;
+	}
+
+	id screen = send_id(UIScreenClass, sel_registerName("mainScreen"));
+	if (screen == nil) {
+		say("redwood: island: no screen\n");
+		return;
+	}
+	redwood_rect bounds = send_rect(screen, sel_registerName("bounds"));
+	double width = boot_double("island_width", ISLAND_DEFAULT_WIDTH);
+	double height = boot_double("island_height", ISLAND_DEFAULT_HEIGHT);
+	double top = boot_double("island_top", ISLAND_DEFAULT_TOP);
+
+	redwood_rect pill = { (bounds.width - width) / 2.0, top, width, height };
+	redwood_rect local = { 0, 0, width, height };
+	/* the window is only the pill, not the screen: a full-screen window would swallow every touch */
+	id window = send_id_rect(send_id(UIWindowClass, sel_registerName("alloc")), sel_registerName("initWithFrame:"), pill);
+	if (window == nil) {
+		say("redwood: island: no window\n");
+		return;
+	}
+	/* above the status bar, below the alerts that must be able to cover it */
+	send_void_double(window, sel_registerName("setWindowLevel:"), 10000000.0 + 1.0);
+
+	/* iOS 13 and later: a window with no scene never appears */
+	id app = send_id(UIApplicationClass, sel_registerName("sharedApplication"));
+	if (app != nil) {
+		id scenes = send_id(app, sel_registerName("connectedScenes"));
+		if (scenes != nil) {
+			id any = send_id(scenes, sel_registerName("anyObject"));
+			if (any != nil) {
+				send_void_id(window, sel_registerName("setWindowScene:"), any);
+			}
+		}
+	}
+
+	id view = send_id_rect(send_id(UIViewClass, sel_registerName("alloc")), sel_registerName("initWithFrame:"), local);
+	if (view == nil) {
+		say("redwood: island: no view\n");
+		return;
+	}
+	id black = send_id(UIColorClass, sel_registerName("blackColor"));
+	send_void_id(view, sel_registerName("setBackgroundColor:"), black);
+	id layer = send_id(view, sel_registerName("layer"));
+	if (layer != nil) {
+		send_void_double(layer, sel_registerName("setCornerRadius:"), height / 2.0);
+		send_void_bool(layer, sel_registerName("setMasksToBounds:"), YES);
+	}
+	send_void_id(window, sel_registerName("addSubview:"), view);
+	send_void_bool(window, sel_registerName("setHidden:"), NO);
+	send_void_bool(window, sel_registerName("setUserInteractionEnabled:"), YES);
+	send_void_bool(view, sel_registerName("setUserInteractionEnabled:"), YES);
+
+	/* a tap on the pill: lock the phone */
+	{
+		Class Target = objc_allocateClassPair(objc_getClass("NSObject"), "RedwoodIslandTarget", 0);
+		Class Recognizer = objc_getClass("UITapGestureRecognizer");
+		if (Target != Nil && Recognizer != Nil) {
+			class_addMethod(Target, sel_registerName("tapped:"), (IMP) island_tapped, "v@:@");
+			objc_registerClassPair(Target);
+			id target = send_id(send_id(Target, sel_registerName("alloc")), sel_registerName("init"));
+			id (*send_gr)(id, SEL, id, SEL) = (id (*)(id, SEL, id, SEL)) objc_msgSend;
+			id gesture = send_gr(send_id(Recognizer, sel_registerName("alloc")),
+			    sel_registerName("initWithTarget:action:"), target, sel_registerName("tapped:"));
+			if (gesture != nil) {
+				send_void_id(view, sel_registerName("addGestureRecognizer:"), gesture);
+			}
+		}
+	}
+
+	island_window = window;
+	say("redwood: island: %0.fx%0.f at y=%0.f over the status bar; tap it to lock\n", width, height, top);
+}
+
+
+/* ---- a minimal symbol rebinder, and the two MobileGestalt answers -----------------------------------
+ *
+ * iOS decides whether this device has ProMotion (and the Dynamic Island) from MobileGestalt, whose
+ * answers are a table keyed by the product type -- and the product type is what the boot loader
+ * injects as hw.machine, which cannot be changed from the image (booting with machine_model=iPhone15,2
+ * took the kernel down before it printed its second line). The answers themselves can be changed here
+ * instead: SpringBoard imports MGGetBoolAnswer and MGGetFloat32Answer, and rebinding those two symbol
+ * pointers in its own __DATA is enough.
+ *
+ * The rebinder is the classic fishhook walk: the image's __DATA* segments, of which the sections named
+ * __got/__auth_got/__la_symbol_ptr/__nl_symbol_ptr hold one pointer per imported symbol; a pointer that
+ * lies inside __LINKEDIT is one of those, and the indirect symbol table says which symbol it is.
+ */
+#include <mach-o/dyld.h>
+#include <mach-o/loader.h>
+#include <mach-o/nlist.h>
+
+struct rebinding { const char *name; void *replacement; void **original; };
+
+static bool
+rebind_symbols_for_image(const struct mach_header *header, intptr_t slide, const struct rebinding *bindings,
+    unsigned count)
+{
+	const struct mach_header_64 *mh = (const struct mach_header_64 *) header;
+	const struct segment_command_64 *linkedit = NULL;
+	const struct symtab_command *symtab = NULL;
+	const struct dysymtab_command *dysymtab = NULL;
+	uintptr_t base = 0, end = 0;
+
+	if (header->magic != MH_MAGIC_64) {
+		return false;
+	}
+	for (uint32_t i = 0; i < mh->ncmds; i++) {
+		const struct load_command *lc = (const struct load_command *) ((uintptr_t) mh + sizeof(struct mach_header_64));
+		for (uint32_t j = 0; j < i; j++) {
+			lc = (const struct load_command *) ((uintptr_t) lc + lc->cmdsize);
+		}
+		if (lc->cmd == LC_SEGMENT_64) {
+			const struct segment_command_64 *seg = (const struct segment_command_64 *) lc;
+			if (strcmp(seg->segname, "__LINKEDIT") == 0) {
+				linkedit = seg;
+			}
+		} else if (lc->cmd == LC_SYMTAB) {
+			symtab = (const struct symtab_command *) lc;
+		} else if (lc->cmd == LC_DYSYMTAB) {
+			dysymtab = (const struct dysymtab_command *) lc;
+		}
+	}
+	if (linkedit == NULL || symtab == NULL || dysymtab == NULL) {
+		return false;
+	}
+	base = (uintptr_t) linkedit->vmaddr + (uintptr_t) slide - linkedit->fileoff;
+	end = base + linkedit->vmsize;
+
+	/* the second pass: the sections that hold the pointers */
+	const struct load_command *lc = (const struct load_command *) ((uintptr_t) mh + sizeof(struct mach_header_64));
+	for (uint32_t i = 0; i < mh->ncmds; i++, lc = (const struct load_command *) ((uintptr_t) lc + lc->cmdsize)) {
+		if (lc->cmd != LC_SEGMENT_64) {
+			continue;
+		}
+		const struct segment_command_64 *seg = (const struct segment_command_64 *) lc;
+		if (strncmp(seg->segname, "__DATA", 6) != 0) {
+			continue;
+		}
+		const struct section_64 *sect = (const struct section_64 *) ((uintptr_t) seg + sizeof(struct segment_command_64));
+		for (uint32_t k = 0; k < seg->nsects; k++, sect++) {
+			bool is_symbol_pointer = strcmp(sect->sectname, "__got") == 0 ||
+			    strcmp(sect->sectname, "__auth_got") == 0 ||
+			    strcmp(sect->sectname, "__la_symbol_ptr") == 0 ||
+			    strcmp(sect->sectname, "__nl_symbol_ptr") == 0;
+			if (!is_symbol_pointer) {
+				continue;
+			}
+			const uint32_t *indirect = (const uint32_t *) (base + dysymtab->indirectsymoff);
+			void **slots = (void **) (sect->addr + (uintptr_t) slide);
+			for (uint32_t s = 0; s < sect->size / sizeof(void *); s++) {
+				uint32_t index = indirect[sect->reserved1 + s];
+				if (index == INDIRECT_SYMBOL_LOCAL || index == INDIRECT_SYMBOL_ABS) {
+					continue;
+				}
+				const struct nlist_64 *symbols = (const struct nlist_64 *) (base + symtab->symoff);
+				const char *names = (const char *) (base + symtab->stroff);
+				const char *name = names + symbols[index].n_un.n_strx;
+				for (unsigned b = 0; b < count; b++) {
+					if (strcmp(name + 1, bindings[b].name) != 0) {
+						continue;
+					}
+					if (bindings[b].original != NULL && *bindings[b].original == NULL) {
+						*bindings[b].original = slots[s];
+					}
+					slots[s] = bindings[b].replacement;
+				}
+			}
+		}
+	}
+	return true;
+}
+
+/* the two answers that matter. A key that says yes to ProMotion and to the island is what SpringBoard
+ * asks for; the names are matched loosely because the exact strings differ between iOS releases. */
+static BOOL (*original_mg_bool)(CFStringRef);
+static float (*original_mg_float)(CFStringRef);
+
+static bool
+key_mentions(CFStringRef key, const char *needle)
+{
+	char buffer[256] = "";
+
+	if (key == NULL || CFStringGetCString(key, buffer, sizeof(buffer), kCFStringEncodingUTF8) == 0) {
+		return false;
+	}
+	for (char *at = buffer; *at != 0; at++) {
+		if (strncasecmp(at, needle, strlen(needle)) == 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static BOOL
+redwood_mg_bool(CFStringRef key)
+{
+	if (key_mentions(key, "promotion") || key_mentions(key, "island") ||
+	    key_mentions(key, "high-refresh") || key_mentions(key, "120")) {
+		char buffer[256] = "?";
+		CFStringGetCString(key, buffer, sizeof(buffer), kCFStringEncodingUTF8);
+		say("redwood: MobileGestalt %s -> YES\n", buffer);
+		return YES;
+	}
+	return original_mg_bool != NULL ? original_mg_bool(key) : NO;
+}
+
+static float
+redwood_mg_float(CFStringRef key)
+{
+	if (key_mentions(key, "refresh-rate") || key_mentions(key, "maximum-frames") ||
+	    key_mentions(key, "promotion")) {
+		char buffer[256] = "?";
+		CFStringGetCString(key, buffer, sizeof(buffer), kCFStringEncodingUTF8);
+		say("redwood: MobileGestalt %s -> 120\n", buffer);
+		return 120.0f;
+	}
+	return original_mg_float != NULL ? original_mg_float(key) : 60.0f;
+}
+
+static void
+install_gestalt_hooks(void)
+{
+	void *mg = dlopen("/System/Library/PrivateFrameworks/MobileGestalt.framework/MobileGestalt", RTLD_NOW);
+	struct rebinding bindings[2];
+	unsigned count = 0;
+
+	if (mg == NULL) {
+		say("redwood: no MobileGestalt to hook\n");
+		return;
+	}
+	bindings[count].name = "MGGetBoolAnswer";
+	bindings[count].replacement = (void *) redwood_mg_bool;
+	bindings[count].original = (void **) &original_mg_bool;
+	count++;
+	bindings[count].name = "MGGetFloat32Answer";
+	bindings[count].replacement = (void *) redwood_mg_float;
+	bindings[count].original = (void **) &original_mg_float;
+	count++;
+	/* the image that matters is SpringBoard itself, image 0; a few others ask as well */
+	for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+		rebind_symbols_for_image(_dyld_get_image_header(i), _dyld_get_image_vmaddr_slide(i), bindings, count);
+	}
+	if (original_mg_bool != NULL) {
+		say("redwood: MobileGestalt hooked (bool %p, float %p)\n", (void *) original_mg_bool, (void *) original_mg_float);
+	} else {
+		say("redwood: MobileGestalt found, but no caller to rebind\n");
+	}
+}
+
 __attribute__((constructor))
 static void
 redwood_springboard_init(void)
@@ -1244,4 +1599,13 @@ redwood_springboard_init(void)
 	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
 		unlock();
 	});
+	/* before anything asks: SpringBoard's own idea of the display is settled in its first seconds */
+	if (!boot_flag("no_gestalt_hook")) {
+		install_gestalt_hooks();
+	}
+	if (!boot_flag("island")) {
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 12 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+			island_install();
+		});
+	}
 }

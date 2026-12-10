@@ -241,6 +241,7 @@ public:
 	uint32_t        fSwapsShown;
 	uint32_t        fLayersShown;           /* which layers the last swap had a surface in */
 	bool            fGraphics;              /* the text console has been told to stop */
+	bool            fPanelOff;              /* RequestPowerChange(0): the power key's blank */
 	/*
 	 * A frame goes to the panel when the GPU is done with it: a thread of ours waits for that
 	 * and copies it there, and whoever made the frame is back at the next one meanwhile. One
@@ -448,7 +449,15 @@ IOMobileFramebuffer::start(IOService * provider)
 	fColumn = IONewZero(uint32_t, fPanelWidth);
 	fColumnWeight = IONewZero(uint16_t, fPanelWidth);
 	fDiff = gDiff != 0;
+	/* OSTypeAlloc does not hand back zeroed memory: a flag nobody sets is whatever was there, and a
+	 * stray "the panel is off" makes drawLayer return without drawing -- the screen goes black and
+	 * SpringBoard, seeing its surfaces never arrive, aborts (9 times in one session). */
+	fPanelOff = false;
 	fDiffLeft = fDiffTop = ~0u;
+	/* what the tunables came out as: fb_hz is a boot-arg tunable, and if the beat below stays 60 Hz the
+	 * question is whether it was read at all. */
+	IOLog("MiniIOMobileFramebuffer: refresh %u Hz (fb_hz=%u), beat %u, threads %u, queue %u, filter %u\n",
+	    refreshHz(), gRefreshHz, gOnTheBeat, gThreads, gQueue, gFilter);
 	IOLog("MiniIOMobileFramebuffer: display %ux%u on a panel of %ux%u (%u bytes per row)\n", fWidth, fHeight,
 	    fPanelWidth, fPanelHeight, fRowBytes);
 
@@ -731,6 +740,10 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 	bool filter = gFilter != 0;
 	RowJob job;
 
+	if (fPanelOff) {
+		return;                 /* asleep: what is on the panel is the black put there when it went off */
+	}
+
 	if (sw <= 0 || sh <= 0) {
 		sx = sy = 0;
 		sw = (int32_t) s->info.width;
@@ -752,7 +765,23 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 	if (px1 <= px0 || py1 <= py0) {
 		return;
 	}
-	if (gGPUDisplay) {
+	/* One to one (the picture is already the panel's size): the GPU's display blit scales, and at a
+	 * factor of exactly 1 it produced garbage -- iOS flagged it with its red status bar (rdar:45025538).
+	 * The row copier below has an unscaled path of its own, so leave this case to it. */
+	bool one_to_one = (px1 - px0 == sw && py1 - py0 == sh);
+	{
+		/* says which way a layer went, and with what geometry: one run answers what would otherwise
+		 * take a build and a guess each (the picture is 1264x2780 on this panel, iOS draws 1125x2436). */
+		static uint32_t logged;
+		if (logged < 12) {
+			logged++;
+			IOLog("fb: layer sid %u src %d,%d %dx%d -> panel %d,%d %dx%d (panel %ux%u, picture %ux%u, "
+			    "one_to_one %d, filter %d, threads %u)\n", s->sid, sx, sy, sw, sh, px0, py0, px1 - px0,
+			    py1 - py0, fPanelWidth, fPanelHeight, fWidth, fHeight, one_to_one ? 1 : 0, filter ? 1 : 0,
+			    fThreads);
+		}
+	}
+	if (gGPUDisplay && !one_to_one) {
 		int32_t source[4] = {sx, sy, sw, sh};
 		int32_t destination[4] = {px0, py0, px1-px0, py1-py0};
 		static uint32_t hardware, fallback;
@@ -1094,10 +1123,10 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		absolutetime_to_nanoseconds(fStatDrawing, &drawing);
 		absolutetime_to_nanoseconds(fStatWaiting, &waiting);
 		absolutetime_to_nanoseconds(fStatBeatWait, &beat);
-		IOLog("MiniIOMobileFramebuffer: %u frames in %llu ms (%llu a second), %llu us each in the driver, after %llu us "
+		IOLog("MiniIOMobileFramebuffer: %u frames in %llu ms (%llu a second) at %u Hz [fb_hz=%u], %llu us each in the driver, after %llu us "
 		    "waiting for the GPU and, %u of them, %llu us for the next refresh; %u swaps waited for the frame before, "
 		    "%u gave up; %u swaps came a refresh late themselves\n", fStatFrames, nanos / NSEC_PER_MSEC,
-		    fStatFrames * NSEC_PER_SEC / nanos, drawing / fStatFrames / NSEC_PER_USEC,
+		    fStatFrames * NSEC_PER_SEC / nanos, refreshHz(), gRefreshHz, drawing / fStatFrames / NSEC_PER_USEC,
 		    waiting / fStatFrames / NSEC_PER_USEC, fStatOnBeat, fStatOnBeat ? beat / fStatOnBeat / NSEC_PER_USEC : 0,
 		    fStatHeld, fStatLost, fStatSwapsLate);
 		fStatSwapsLate = 0;
@@ -1383,9 +1412,33 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 	case kFBMethodSwapSignal:
 	case kFBMethodSwapCancel:
 	case kFBMethodSwapCancelAll:
-	case kFBMethodRequestPowerChange:
 	case kFBMethodChangeFrameInfo:
 		return kIOReturnSuccess;
+	case kFBMethodRequestPowerChange: {
+		/* backboardd asks for 0 when the display goes to sleep (the power key, auto-lock) and
+		 * non-zero when it wakes. Nothing here can turn the AMOLED panel off -- there is no DSI
+		 * driver, the boot loader's picture stays on -- so the picture is painted black instead,
+		 * which on AMOLED is the same thing for the eye and for the battery. */
+		bool off = args->scalarInputCount > 0 && in[0] == 0;
+		IOMobileFramebuffer * fb = fOwner;
+
+		IOLockLock(fb->fLock);
+		if (off != fb->fPanelOff) {
+			fb->fPanelOff = off;
+			if (off && fb->fBase != NULL) {
+				for (uint32_t y = 0; y < fb->fPanelHeight; y++) {
+					uint32_t * row = (uint32_t *) (fb->fBase + (size_t) y * fb->fRowBytes);
+					for (uint32_t x = 0; x < fb->fPanelWidth; x++) {
+						row[x] = 0;
+					}
+				}
+			}
+			IOLog("MiniIOMobileFramebuffer: display %s (RequestPowerChange %d)\n", off ? "off" : "on",
+			    args->scalarInputCount > 0 ? (int) in[0] : -1);
+		}
+		IOLockUnlock(fb->fLock);
+		return kIOReturnSuccess;
+	}
 
 	case kFBMethodNotifications:                    /* in: callback (0 = off), its argument, type, 0 */
 		if (args->scalarInputCount < 3 || in[2] >= kFBNotifyTypes) {

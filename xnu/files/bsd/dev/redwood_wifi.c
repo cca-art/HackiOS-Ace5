@@ -822,11 +822,17 @@ static struct block aoss = { "mailbox", 0x0c300000, 0x400 };
 #define QMP_MESSAGE             64              /* what Linux sends, whatever the text's length */
 
 /*
- * dt: qcom,ipcc@408000 (its interrupt: SPI 229). A doorbell is a processor ("client") and one
- * of its signals; clients: the always-on processor 0, the Wi-Fi DSP 24; signals: 0 the mailbox
- * or GLINK, 2 SMP2P (dt: the mboxes of power-controller@c300000, qcom,smp2p-wpss, glink wpss).
+ * dt: /soc/qcom,ipcc@406000 on the Ace 5 (its interrupt: SPI 229); the addresses below are the
+ * mailbox's. A doorbell is a processor ("client") and one of its signals; clients: the always-on
+ * processor 0, the Wi-Fi DSP 24; signals: 0 the mailbox or GLINK, 2 SMP2P (dt: the mboxes of
+ * power-controller@c300000, qcom,smp2p-wpss, glink wpss).
+ *
+ * Neither WPSS nor a Wi-Fi DSP exists on this phone: it has no qcom,smp2p-wpss and no glink wpss
+ * node, and its Wi-Fi is qcom,cnss-kiwi@b0000000 on PCIe 0x1c00000, so step 2's doorbell read
+ * belongs to the other machine this driver was written on; the block was also mapped a page past
+ * the mailbox at 0x408000, where a read is an abort. Corrected for when it is asked for anyway.
  */
-static struct block ipcc = { "ipcc", 0x00408000, 0x1000 };
+static struct block ipcc = { "ipcc", 0x00406000, 0x1000 };
 #define IPCC_SEND               0x0c            /* write client << 16 | signal: ring it */
 #define IPCC_RECEIVED           0x10            /* who rang us, the same way; all ones: nobody */
 #define IPCC_ENABLE             0x14            /* write: hear that client's signal */
@@ -866,7 +872,7 @@ step_mailbox(void)
 		get(&aoss, "the length of the message in our mailbox", box);
 	}
 
-	announce("read who has rung our doorbell (IPCC, 0x408000: the first access to that block)");
+	announce("read who has rung our doorbell (IPCC, 0x406000: the first access to that block)");
 	get(&ipcc, "received", IPCC_RECEIVED);
 	return true;
 }
@@ -4139,6 +4145,9 @@ redwood_wifi_quiesce(void)
 	dsp_shutdown("the kernel is on its way back to the loader");
 }
 
+static void redwood_pcie_probe(uint32_t step);
+static void redwood_pcie_thread(void *parameter, wait_result_t result);
+static uint32_t pcie_probe_step;
 #define REDWOOD_SOC_BASE        0x00400000ul    /* where the loader says the phone's peripherals begin (its "redwood") */
 
 extern vm_offset_t pe_arm_get_soc_base_phys(void);
@@ -4266,6 +4275,24 @@ redwood_wifi_init(void)
 	uint64_t size = 0;
 	thread_t thread;
 
+	/* wifi_pcie=N is its own switch, not a step of wifi=1: it is what the WCN7850's port starts with,
+	 * and it must run whether or not wifi=1 was asked for. */
+	{
+		uint32_t pstep = 0;
+		if (PE_parse_boot_argn("wifi_pcie", &pstep, sizeof(pstep)) && pstep) {
+			thread_t probe_thread;
+
+			pcie_probe_step = pstep;
+			if (kernel_thread_start(redwood_pcie_thread, NULL, &probe_thread) == KERN_SUCCESS) {
+				thread_deallocate(probe_thread);
+				printf("wifi: PCIe probe scheduled 30 s after start (step %u)\n", pstep);
+			} else {
+				printf("wifi: PCIe probe: no thread\n");
+			}
+			return;
+		}
+	}
+
 	PE_parse_boot_argn("wifi_step", &last_step, sizeof(last_step));
 	if (last_step == 0 && (!PE_parse_boot_argn("wifi", &on, sizeof(on)) || on == 0)) {
 		return;
@@ -4273,6 +4300,21 @@ redwood_wifi_init(void)
 	if (last_step == 0 && on != 1) {
 		printf("wifi: wifi=%u is not understood: wifi=1 turns the radio on, wifi_step=N goes the first N steps of that\n", on);
 		return;
+	}
+	/* The Ace 5's radio is a WCN7850: a PCIe endpoint with BHI/MHI of its own, NOT the WPSS processor
+	 * this driver knows (whose firmware goes into host memory at 0x9ae00000 and is started through
+	 * TrustZone). Every address below is the POCO's; run on this phone it reads what is not there and
+	 * takes the kernel down before a line is logged. Until there is a driver for the new one, refuse:
+	 * wifi=1 then costs a boot, not a hang. wifi_force=1 overrides, for the port's own work. */
+	{
+		uint32_t force = 0;
+		if (!(PE_parse_boot_argn("wifi_force", &force, sizeof(force)) && force)) {
+			printf("wifi: this phone's radio is a WCN7850 (PCIe, BHI/MHI) and this driver is the POCO's WCN6750 "
+			    "(WPSS, firmware in host memory, started through TrustZone): nothing here applies. Refusing, so "
+			    "that wifi=1 cannot hang the boot. The port for the new radio is the work of weeks.\n");
+			return;
+		}
+		printf("wifi: wifi_force=1: running the POCO's driver against unknown hardware -- expect a hang\n");
 	}
 	if (pe_arm_get_soc_base_phys() != REDWOOD_SOC_BASE) {
 		if (last_step != 0 && PE_parse_boot_argn("wifi_lx", &back, sizeof(back)) && back) {
@@ -4391,3 +4433,622 @@ redwood_wifi_init(void)
  *     engines and the rings of the data path. Those can be looked at in turn as well, at the
  *     price of a thread that never sleeps while the link is up.
  */
+
+/* ---- PCIe0, for the WCN7850 ---------------------------------------------------------------------------
+ *
+ * The Ace 5's radio is a PCIe endpoint (qcom,cnss-kiwi, device id 0x1107). Before anything on it can be
+ * read, PCIe0 has to be powered and out of reset. Every number below comes from this board's own device
+ * tree (qcom,pcie@1c00000) or from mainline drivers/clk/qcom/gcc-sm8650.c -- none of it is guessed:
+ *
+ *   PARF      0x1c00000  (0x3000)      PHY   0x1c06000 (0x2000)
+ *   DBI       0x60000000 (0xf1d)       ELBI  0x60001000 (0x1000)
+ *   GCC       0x100000   (0xc0000)
+ *     PCIe0 core reset   0x6b000       PCIe0 PHY reset   0x6c01c
+ *     PHY common reset   0x6f000       PHY com reset     0x6f010
+ *     PCIe0 GDSCR        0x6b004       PCIe0 PHY GDSCR   0x6c000
+ *     clock branches:    0x6b020 slv_axi, 0x6b02c mstr_axi, 0x6b038 cfg_ahb,
+ *                        0x6b048 pipe,   0x6b054 phy_rchng, 0x10058 cnoc_sf_axi
+ *   WLAN_EN   TLMM GPIO 16 (0x0f100000 + 0x1000 * 16)
+ *
+ * Boot-arg wifi_pcie=N, deliberately separate from wifi=1: this touches power and resets, and a mistake
+ * here hangs the bus. Step by step, so that the last line printed says where it stopped. The steps:
+ *
+ *   1  GCC: read the two GDSCRs, then clear each rail's software-collapse bit (31)
+ *   2  the clock branches and their vote registers
+ *   3  the four resets (PCIe0, its PHY, the PHY's common block and its COM)
+ *   4  WLAN_EN (TLMM GPIO 16) high, then map PARF, PHY, ELBI and DBI and read each
+ *   5  PERST (GPIO 94) low, hold, release; the PHY's 115-write sequence from the board's device tree
+ *   6  wait for the PHY's PLL (bit 6 of PHY+0x214), then print PARF's LTSSM (reading only)
+ *   7  ELBI: the controller's own view of the link (bit 0 = up); with wifi_pcie_dbi=1 also the
+ *      endpoint's config header through DBI -- 0x00 vendor/device (want 17cb:1107), 0x08 class,
+ *      0x70/0x74 link capabilities and control/status
+ *   8  the iATU as the boot loader left it, behind the same wifi_pcie_dbi=1 as step 7
+ *   9  programme outbound region 0 so that a range of this CPU's addresses means the endpoint's
+ *      registers -- needs wifi_pcie_cpu=<cpu phys> and wifi_pcie_tgt=<endpoint phys>, and without
+ *      them it writes nothing at all
+ *  10  dump the endpoint's first 1 KB through that window (the MHI registers), needs wifi_pcie_dump=1
+ *
+ * Why DBI has a switch of its own: the first run of step 7 read DBI straight after the LTSSM line and
+ * the machine went black. DBI is the bridge to the endpoint's config space, and a read of it while the
+ * controller has not finished coming up hangs the AXI bus instead of returning an error. Steps 1 to 6
+ * touch only PARF, PHY, GCC and TLMM, and those have all been read before without harm.
+ *
+ * Everything past step 10 writes into the endpoint: the MHI rings, the firmware image, then WMI over
+ * HTC, then 802.11 itself. None of it is written yet, and the dump of step 10 is what it waits for. */
+
+#include "redwood_pcie_table.h"
+
+#define GCC_PA          0x100000UL
+#define PCIE_PARF_PA    0x1c00000UL
+#define PCIE_PHY_PA     0x1c06000UL
+#define PCIE_ELBI_PA    0x60001000UL
+#define PCIE_DBI_PA     0x60000000UL      /* dt: qcom,pcie@1c00000: "dbi" 0x60000000, 0xf1d */
+#define TLMM_PA         0x0f100000UL
+
+#define GCC_PCIE0_BCR       0x6b000UL
+#define GCC_PCIE0_PHY_BCR   0x6c01cUL
+#define GCC_PCIE_PHY_BCR    0x6f000UL
+#define GCC_PCIE_PHY_COM    0x6f010UL
+#define GCC_PCIE0_GDSCR     0x6b004UL
+#define GCC_PCIE0_PHY_GDSCR 0x6c000UL
+
+/*
+ * PCIe0's clocks, as Linux mainline has them for THIS SoC (drivers/clk/qcom/gcc-sm8650.c), not for
+ * the SM8550 the other ports were written on. Every one of them is a "voted" branch: its halt
+ * register is a status register whose bit 31 says CLK_OFF, and the clock is turned on by setting a
+ * bit in one of two vote registers -- NOT by writing to the halt register, which is what this file
+ * did first and why step 2 wrote into the wrong places:
+ *
+ *   halt 0x6b020 slv_axi      vote 0x52008 bit 0        halt 0x6b054 phy_rchng  vote 0x52000 bit 22
+ *   halt 0x6b02c mstr_axi     vote 0x52008 bit 1        halt 0x10058 cnoc_sf_axi vote 0x52008 bit 6
+ *   halt 0x6b038 cfg_ahb      vote 0x52008 bit 2        halt 0x10064 aggre_noc  vote 0x52000 bit 12
+ *   halt 0x6b03c aux          vote 0x52008 bit 3        halt 0x6b018 qmip_ahb   vote 0x52000 bit 11
+ *   halt 0x6b048 pipe         vote 0x52008 bit 4        halt 0x10050 cfg_noc_ahb vote 0x52000 bit 20
+ *   halt 0x6b01c slv_q2a_axi  vote 0x52008 bit 5        halt 0x10074 ddrss_sf   vote 0x52000 bit 19
+ */
+#define GCC_PCIE0_VOTE8         0x52008UL       /* bits 0..6: slv_axi, mstr_axi, cfg_ahb, aux, pipe, slv_q2a, cnoc_sf */
+#define GCC_PCIE0_VOTE0         0x52000UL       /* bits 11, 12, 19, 20, 22 */
+#define GCC_PCIE0_COLLAPSE      0x5214cUL       /* bit 0 collapses PCIe0, bit 3 its PHY */
+#define VOTE8_ALL               0x7fU
+#define VOTE0_WIFI              ((1u << 22) | (1u << 12))       /* phy_rchng, aggre_noc_pcie_axi */
+
+static const struct { uint32_t halt, vote, bit; uint32_t hwcg; const char *name; } pcie_clocks[] = {
+	{ 0x6b020UL, GCC_PCIE0_VOTE8, 0,  1, "slv_axi" },
+	{ 0x6b02cUL, GCC_PCIE0_VOTE8, 1,  0, "mstr_axi" },
+	{ 0x6b038UL, GCC_PCIE0_VOTE8, 2,  0, "cfg_ahb" },
+	{ 0x6b03cUL, GCC_PCIE0_VOTE8, 3,  0, "aux" },
+	{ 0x6b048UL, GCC_PCIE0_VOTE8, 4,  0, "pipe" },
+	{ 0x6b01cUL, GCC_PCIE0_VOTE8, 5,  0, "slv_q2a_axi" },
+	{ 0x10058UL, GCC_PCIE0_VOTE8, 6,  1, "cnoc_sf_axi" },
+	{ 0x10064UL, GCC_PCIE0_VOTE0, 12, 1, "aggre_noc_pcie_axi" },
+	{ 0x6b054UL, GCC_PCIE0_VOTE0, 22, 0, "phy_rchng" },
+};
+
+/* The probe runs from a thread of its own, thirty seconds after the system is up: every write in it
+ * can hang the bus (a register touched with its clock off is an abort), and started where it used to be
+ * -- at the Wi-Fi driver's own start, before SpringBoard exists -- a hang there is a black screen and
+ * no log at all. From here the system is up first, the log has been written, and the last line says
+ * which write did it. It was twenty seconds; thirty is the number asked for, and the margin is the
+ * point -- SpringBoard is still drawing its first frames at twenty, and a hang then leaves a screen
+ * that never finishes coming up with the log cut off in the middle of a frame. */
+static void
+redwood_pcie_thread(void *parameter, __unused wait_result_t result)
+{
+	delay_for_interval(30, NSEC_PER_SEC);
+	redwood_pcie_probe(pcie_probe_step);
+}
+
+/* ---- step 2b: what powers the radio ------------------------------------------------------------ */
+
+/*
+ * qcom,cnss-kiwi names SEVEN supplies, and every one is an RPMh regulator -- a rail the
+ * application processor has to VOTE for through the sequencer before it has any voltage at all.
+ * They were read out of the phone's own device tree: the property, the qcom,resource-name of the
+ * regulator node it points at (which is the id in RPMh's cmd-db), and that node's qcom,init-voltage.
+ *
+ *   vdd-wlan       smpi4    852 mV     pm_v8_s4       the module's own core
+ *   vdd-wlan-aon   smpc2    852 mV     pm_v6c_s2      the always-on part
+ *   vdd-wlan-dig   smpc3    976 mV     pm_v6c_s3      the digital part
+ *   vdd-wlan-rfa1  smpc6   1856 mV     pm_v6c_s6      the power amplifier, 1
+ *   vdd-wlan-rfa2  smpc1   1256 mV     pm_v6c_s1      the power amplifier, 2
+ *   vdd-wlan-io    ldob15 1800 mV     pm_humu_l15    its IO
+ *   vdd-wlan-io12  ldoc3  1200 mV     pm_v6c_l3      its IO, 1.2 V
+ *
+ * This was the thing the first five steps of the PCIe bring-up never did: the link sat at LTSSM 0
+ * (Detect) with everything else in order, because nothing had turned the module on. Note that an
+ * UNPOWERED chip clamps its own PERST# input low through its ESD diodes, which is why the pad read
+ * back 0 even with the pin driving high -- that reading was not the bug it looked like.
+ *
+ * Reading only, here: the addresses RPMh uses for them and whatever the sequencer's slots already
+ * hold (the boot loader's votes are visible in them). The votes themselves are the next step.
+ */
+static const struct {
+	const char *supply;
+	const char *resource;
+	uint32_t microvolt;
+} wifi_rails[] = {
+	{ "vdd-wlan",      "smpi4",  852000 },
+	{ "vdd-wlan-aon",  "smpc2",  852000 },
+	{ "vdd-wlan-dig",  "smpc3",  976000 },
+	{ "vdd-wlan-rfa1", "smpc6", 1856000 },
+	{ "vdd-wlan-rfa2", "smpc1", 1256000 },
+	{ "vdd-wlan-io",   "ldob15", 1800000 },
+	{ "vdd-wlan-io12", "ldoc3",  1200000 },
+};
+
+static void
+pcie_show_power(void)
+{
+	/* The two mappings, each checked: ml_io_map can fail, and cmd_db_there() dereferences its
+	 * pointer before asking whether that went well -- which is what the 11:18 run died of, with
+	 * the log ending on the last line of step 2. */
+	if (cmd_db == NULL) {
+		cmd_db = (const struct cmd_db_header *)ml_io_map_wcomb(CMD_DB_PHYS, CMD_DB_SIZE);       /* memory, not registers */
+	}
+	if (cmd_db == NULL || !cmd_db_there()) {
+		printf("wifi: PCIe: RPMh's cmd-db is not at %#lx (pointer %p): the supplies cannot be looked up\n",
+		    (unsigned long)CMD_DB_PHYS, (const void *)cmd_db);
+		return;
+	}
+	need(&rsc);
+	if (rsc.base == 0) {
+		printf("wifi: PCIe: the sequencer at %#x did not map: its slots are not read\n", rsc.phys);
+	}
+	printf("wifi: PCIe: step 2b: the radio's seven supplies, as RPMh knows them\n");
+	for (unsigned i = 0; i < sizeof(wifi_rails) / sizeof(wifi_rails[0]); i++) {
+		const struct cmd_db_entry *entry = rpmh_resource(wifi_rails[i].resource, 0);
+		unsigned found = 0;
+
+		if (entry == NULL) {
+			printf("wifi: PCIe:   %-15s %-7s NOT in cmd-db\n", wifi_rails[i].supply, wifi_rails[i].resource);
+			continue;
+		}
+		printf("wifi: PCIe:   %-15s %-7s address %#010x, want %u mV", wifi_rails[i].supply,
+		    wifi_rails[i].resource, entry->address, wifi_rails[i].microvolt / 1000);
+		/* what the sequencer's slots hold for that address: a vote that is already there */
+		for (unsigned t = 0; rsc.base != 0 && t < 8; t++) {
+			uint32_t enabled = rd(rsc.base + RSC_TCS(t) + TCS_ENABLED);
+
+			for (unsigned c = 0; c < 16; c++) {
+				if (rd(rsc.base + RSC_TCS(t) + TCS_COMMAND(c) + 4) != entry->address) {
+					continue;
+				}
+				printf("; TCS %u/%u = %#x%s", t, c, rd(rsc.base + RSC_TCS(t) + TCS_COMMAND(c) + 8),
+				    enabled & (1u << c) ? " (enabled)" : "");
+				found++;
+			}
+		}
+		printf("%s\n", found == 0 ? "; nothing voted" : "");
+	}
+}
+
+static void
+redwood_pcie_probe(uint32_t step)
+{
+	vm_offset_t gcc, parf, phy, elbi, tlmm, dbi;
+	uint32_t v;
+
+	printf("wifi: PCIe0: step %u of the radio's bring-up\n", step);
+
+	gcc = ml_io_map(GCC_PA, 0xc0000UL);
+	if (gcc == 0) { printf("wifi: PCIe: GCC did not map\n"); return; }
+
+	printf("wifi: PCIe: GDSCR before: core %#x, phy %#x, collapse %#x\n",
+	    rd(gcc + GCC_PCIE0_GDSCR), rd(gcc + GCC_PCIE0_PHY_GDSCR), rd(gcc + GCC_PCIE0_COLLAPSE));
+
+	/* power on. Mainline's gdsc_enable does two things for these two rails (both are VOTABLE with
+	 * RETAIN_FF_ENABLE in gcc-sm8650.c): clear the rail's bit in the collapse register -- on this SoC
+	 * 0x5214c, bit 0 for PCIe0 and bit 3 for its PHY, which is what holds them down -- and then set
+	 * the software-collapse bit (31) of each GDSCR to "on". */
+	wr(gcc + GCC_PCIE0_COLLAPSE, rd(gcc + GCC_PCIE0_COLLAPSE) & ~((1u << 0) | (1u << 3)));
+	delay_for_interval(1, NSEC_PER_MSEC);
+	v = rd(gcc + GCC_PCIE0_GDSCR);      wr(gcc + GCC_PCIE0_GDSCR, v & ~(1u << 31));
+	v = rd(gcc + GCC_PCIE0_PHY_GDSCR);  wr(gcc + GCC_PCIE0_PHY_GDSCR, v & ~(1u << 31));
+	delay_for_interval(2, NSEC_PER_MSEC);
+	printf("wifi: PCIe: GDSCR after:  core %#x, phy %#x, collapse %#x\n",
+	    rd(gcc + GCC_PCIE0_GDSCR), rd(gcc + GCC_PCIE0_PHY_GDSCR), rd(gcc + GCC_PCIE0_COLLAPSE));
+	if (step < 2) return;
+
+	/*
+	 * The clocks, now with the registers this SoC really has (see the table above).
+	 *
+	 * What went wrong before: this step wrote 1 to each halt register -- which does not enable a
+	 * voted branch, it is a status register -- and wrote 0x10 to the two vote registers, where bit 4
+	 * of 0x52000 is not a clock vote at all (that register's bits are 11, 12, 19, 20 and 22). A bit
+	 * that is not a vote but something else in a GCC register can take down whatever it does belong
+	 * to, and that is the run that froze and went black.
+	 *
+	 * Step 2 alone only reads. wifi_pcie_clk=1 casts the votes, then waits for each branch's CLK_OFF
+	 * to clear and prints it, so a machine that stops says which clock it was waiting for.
+	 */
+	{
+		uint32_t clk = 0, before8, before0;
+
+		PE_parse_boot_argn("wifi_pcie_clk", &clk, sizeof(clk));
+		before8 = rd(gcc + GCC_PCIE0_VOTE8);
+		before0 = rd(gcc + GCC_PCIE0_VOTE0);
+		printf("wifi: PCIe: step 2: votes now 0x52008 = %#x, 0x52000 = %#x, collapse 0x5214c = %#x\n",
+		    before8, before0, rd(gcc + GCC_PCIE0_COLLAPSE));
+		for (unsigned i = 0; i < sizeof(pcie_clocks) / sizeof(pcie_clocks[0]); i++) {
+			printf("wifi: PCIe:   %-18s halt %#08x = %#x (%s)\n", pcie_clocks[i].name,
+			    pcie_clocks[i].halt, rd(gcc + pcie_clocks[i].halt),
+			    (rd(gcc + pcie_clocks[i].halt) & (1u << 31)) ? "CLK_OFF" : "running");
+		}
+		if (clk == 0) {
+			printf("wifi: PCIe: step 2: nothing written (wifi_pcie_clk=1 casts the votes)\n");
+		} else {
+			/* the GDSCs first: out of collapse, then on -- what gdsc_enable does in mainline */
+			printf("wifi: PCIe: step 2: uncollapsing PCIe0 (0x5214c bit 0) and its PHY (bit 3)\n");
+			wr(gcc + GCC_PCIE0_COLLAPSE, rd(gcc + GCC_PCIE0_COLLAPSE) & ~((1u << 0) | (1u << 3)));
+			delay_for_interval(1, NSEC_PER_MSEC);
+			/*
+			 * Three of these branches also carry a hardware clock-gating bit (hwcg_bit = 1 in
+			 * gcc-sm8650.c: slv_axi 0x6b020, cnoc_sf_axi 0x10058, aggre_noc_pcie_axi 0x10064).
+			 * While that bit is set the branch is gated by the hardware and a software vote does
+			 * nothing: the first run that voted left exactly those three reporting bit 1 in their
+			 * status word -- 0x80000002 -- and the clocks stayed off. Clearing bit 1 hands them
+			 * back to software, and the vote below is what turns them on.
+			 */
+			for (unsigned i = 0; i < sizeof(pcie_clocks) / sizeof(pcie_clocks[0]); i++) {
+				if (pcie_clocks[i].hwcg != 0 && (rd(gcc + pcie_clocks[i].halt) & (1u << pcie_clocks[i].hwcg))) {
+					printf("wifi: PCIe:   %-18s hardware-gated: clearing bit %u of %#08x\n",
+					    pcie_clocks[i].name, pcie_clocks[i].hwcg, pcie_clocks[i].halt);
+					wr(gcc + pcie_clocks[i].halt, rd(gcc + pcie_clocks[i].halt) & ~(1u << pcie_clocks[i].hwcg));
+				}
+			}
+			printf("wifi: PCIe: step 2: voting %#x in 0x52008 and %#x in 0x52000\n", VOTE8_ALL, VOTE0_WIFI);
+			wr(gcc + GCC_PCIE0_VOTE8, rd(gcc + GCC_PCIE0_VOTE8) | VOTE8_ALL);
+			wr(gcc + GCC_PCIE0_VOTE0, rd(gcc + GCC_PCIE0_VOTE0) | VOTE0_WIFI);
+			delay_for_interval(1, NSEC_PER_MSEC);
+			for (unsigned i = 0; i < sizeof(pcie_clocks) / sizeof(pcie_clocks[0]); i++) {
+				uint32_t halt = 0;
+
+				for (unsigned t = 0; t < 20; t++) {
+					halt = rd(gcc + pcie_clocks[i].halt);
+					if ((halt & (1u << 31)) == 0) {
+						break;
+					}
+					delay_for_interval(1, NSEC_PER_MSEC);
+				}
+				printf("wifi: PCIe:   %-18s halt %#08x = %#x (%s)\n", pcie_clocks[i].name,
+				    pcie_clocks[i].halt, halt, (halt & (1u << 31)) ? "STILL CLK_OFF" : "running");
+			}
+			printf("wifi: PCIe: step 2: votes after 0x52008 = %#x, 0x52000 = %#x\n",
+			    rd(gcc + GCC_PCIE0_VOTE8), rd(gcc + GCC_PCIE0_VOTE0));
+		}
+	}
+	/* step 2b: the supplies the module needs, read through RPMh's own tables (no writes here) */
+	if (step >= 2) {
+		pcie_show_power();
+	}
+	if (step < 3) return;
+
+	/* out of reset: BCR bit 0 asserts, 0 releases */
+	wr(gcc + GCC_PCIE0_BCR, 0);
+	wr(gcc + GCC_PCIE0_PHY_BCR, 0);
+	wr(gcc + GCC_PCIE_PHY_BCR, 0);
+	wr(gcc + GCC_PCIE_PHY_COM, 0);
+	delay_for_interval(10, NSEC_PER_MSEC);
+	printf("wifi: PCIe: resets released\n");
+	if (step < 4) return;
+
+	/* the radio's own enable line: TLMM GPIO 16, a plain output, high */
+	tlmm = ml_io_map(TLMM_PA, 0x100000UL);
+	if (tlmm != 0) {
+		wr(tlmm + 0x1000UL * 16UL, 0x2 | (3u << 2) | (2u << 6) | (1u << 9));  /* no pull, func 3=GPIO, 8mA, out */
+		wr(tlmm + 0x1000UL * 16UL + 4, 2);
+		printf("wifi: PCIe: WLAN_EN (gpio 16) high, level now %u\n", rd(tlmm + 0x1000UL * 16UL + 4) & 1);
+	} else {
+		printf("wifi: PCIe: TLMM did not map\n");
+	}
+	delay_for_interval(20, NSEC_PER_MSEC);
+
+	parf = ml_io_map(PCIE_PARF_PA, 0x3000UL);
+	phy  = ml_io_map(PCIE_PHY_PA, 0x2000UL);
+	elbi = ml_io_map(PCIE_ELBI_PA, 0x1000UL);
+	dbi  = ml_io_map(PCIE_DBI_PA, 0x1000UL);
+	if (parf == 0 || phy == 0 || elbi == 0) {
+		printf("wifi: PCIe: a block did not map (parf %#lx phy %#lx elbi %#lx)\n", parf, phy, elbi);
+		return;
+	}
+	printf("wifi: PCIe: PARF alive? 0x0 = %#x, 0x8 = %#x\n", rd(parf), rd(parf + 8));
+	printf("wifi: PCIe: PHY  status %#x (bit6 = PLL lock), power %#x\n",
+	    rd(phy + 0x214), rd(phy + 0x240));
+	printf("wifi: PCIe: ELBI %#x\n", rd(elbi));
+	if (step < 5) return;
+
+	/* Step 5: PERST, then the PHY's own sequence.
+	 *
+	 * The 115 writes below are the board's, taken from its device tree (qcom,phy-sequence) and
+	 * generated into redwood_pcie_table.h -- the same table the boot loader uses. The order matters
+	 * and is the one Android's log shows: assert the endpoint's reset, bring the PHY up, release the
+	 * reset, train the link. */
+	{
+		/* The three pins the board's device tree names (pcie0_perst_default, pcie0_clkreq_default,
+		 * pcie0_wake_default and cnss_wlan_en_active):
+		 *
+		 *   gpio94  PERST#  output, pull down, 2 mA      -- held asserted through the PHY's sequence
+		 *   gpio95  CLKREQ# function 2 (pcie0_clk_req_n) -- without it the link cannot train: the
+		 *                                                    endpoint waits for the clock request line
+		 *   gpio96  WAKE#   input, pull up
+		 *
+		 * TLMM register 0x0 per pin, bits 0-1 pull (0 none, 1 down, 3 up), 2-4 function (3 = GPIO),
+		 * 6-8 drive (2 mA * (n+1)), 9 output enable; 0x4 is the level, bit 1 out, bit 0 in.
+		 *
+		 * gpio95 was left as GPIO in the first run of this step. That is one of the things that
+		 * keeps a link at "not L0" while everything else looks right. */
+		if (tlmm != 0) {
+			wr(tlmm + 0x1000UL * 95UL, (2u << 2) | (2u << 6));          /* CLKREQ: function 2, 2 mA */
+			wr(tlmm + 0x1000UL * 96UL, (1u << 0) | (3u << 2) | (3u << 6)); /* WAKE: GPIO in, pull up, 8 mA */
+			printf("wifi: PCIe: CLKREQ (gpio 95) mux cfg %#x, WAKE (gpio 96) cfg %#x\n",
+			    rd(tlmm + 0x1000UL * 95UL), rd(tlmm + 0x1000UL * 96UL));
+			wr(tlmm + 0x1000UL * 94UL, (1u << 0) | (3u << 2) | (0u << 6) | (1u << 9)); /* PERST out, pull down, 2 mA */
+			wr(tlmm + 0x1000UL * 94UL + 4, 0);        /* asserted (low) ... */
+			delay_for_interval(10, NSEC_PER_MSEC);
+			printf("wifi: PCIe: step 5: PERST asserted (gpio 94 cfg %#x, level %u)\n",
+			    rd(tlmm + 0x1000UL * 94UL), rd(tlmm + 0x1000UL * 94UL + 4) & 1);
+		}
+
+		printf("wifi: PCIe: PHY power-down first (offset 0x240)\n");
+		wr(phy + 0x240UL, 3);                         /* the sequence's own first write: powered down */
+		delay_for_interval(1, NSEC_PER_MSEC);
+
+		printf("wifi: PCIe: applying %u PHY register writes\n", (unsigned) (sizeof(pcie_phy_sequence) / sizeof(pcie_phy_sequence[0])));
+		for (unsigned i = 0; i < sizeof(pcie_phy_sequence) / sizeof(pcie_phy_sequence[0]); i++) {
+			wr(phy + pcie_phy_sequence[i].offset, pcie_phy_sequence[i].value);
+			if (pcie_phy_sequence[i].delay != 0) {
+				delay_for_interval(pcie_phy_sequence[i].delay, NSEC_PER_MSEC);
+			}
+		}
+		printf("wifi: PCIe: PHY sequence applied, last offset %#x\n",
+		    pcie_phy_sequence[sizeof(pcie_phy_sequence) / sizeof(pcie_phy_sequence[0]) - 1].offset);
+
+		/* The PHY's PLL has to be locked before the endpoint is let go: mainline's qcom driver
+		 * powers the PHY (which waits for exactly this bit), deasserts the reset second, and the
+		 * link trains on its own after that. The first version of this step released PERST before
+		 * the PHY was even programmed -- an endpoint that never saw a stable reference clock. */
+		{
+			uint32_t pll = 0;
+
+			for (unsigned i = 0; i < 100; i++) {
+				pll = rd(phy + 0x214UL);
+				if (pll & (1u << 6)) {
+					break;
+				}
+				delay_for_interval(10, NSEC_PER_MSEC);
+			}
+			printf("wifi: PCIe: PHY status %#x after the sequence: PLL %s\n", pll,
+			    (pll & (1u << 6)) ? "locked" : "NOT locked");
+		}
+		if (tlmm != 0) {
+			wr(tlmm + 0x1000UL * 94UL + 4, 2);        /* PERST released (high) */
+			delay_for_interval(20, NSEC_PER_MSEC);
+			printf("wifi: PCIe: PERST released, level %u\n", rd(tlmm + 0x1000UL * 94UL + 4) & 1);
+		}
+		if (step < 6) return;
+
+		/* the PHY says whether its PLL locked: bit 6 of the status register the device tree names */
+		{
+			uint32_t status = 0;
+
+			for (unsigned i = 0; i < 100; i++) {
+				status = rd(phy + 0x214UL);
+				if (status & (1u << 6)) {
+					break;
+				}
+				delay_for_interval(10, NSEC_PER_MSEC);
+			}
+			printf("wifi: PCIe: PHY status %#x: PLL %s\n", status,
+			    (status & (1u << 6)) ? "locked" : "NOT locked");
+			if ((status & (1u << 6)) == 0) {
+				printf("wifi: PCIe: stopping here (no PLL, so no link)\n");
+				return;
+			}
+		}
+
+		/* the link's own state: PARF records the LTSSM, and 0x111 at the bottom means L0 (up) */
+		{
+			uint32_t ltssm = rd(parf + 0x1b0UL);
+
+			printf("wifi: PCIe: PARF LTSSM %#x%s\n", ltssm, (ltssm & 0xff) == 0x11 ? " (L0: the link is up)" : " (not L0)");
+		}
+	}
+	if (step < 7) return;
+
+	/*
+	 * Step 7: is anything behind the link?
+	 *
+	 * The controller's "designware configuration space" is at DBI 0x60000000 and holds the endpoint's
+	 * own config header as the link sees it: 0x00 is vendor id in the low half and device id in the
+	 * high half, 0x08 class and revision, and a type 1 header has the link's capabilities at 0x70,
+	 * its control word at 0x74 and its status word at 0x76 (speed in the low four bits, negotiated
+	 * width in the four above). All reads: nothing here changes the state of the bus.
+	 *
+	 * What it answers settles one question the LTSSM alone cannot: the PHY can say L0 while the
+	 * endpoint is dead (a wrong PERST, a rail that never came up), and then DBI reads back 0xffffffff.
+	 * The Ace 5's radio is 0x17cb:0x1107 -- qualcomm's vendor id and the WCN7850's device id, from
+	 * its own device tree (qcom,pcie@1c00000/pcie0_rp/cnss_pci0).
+	 */
+	if (dbi == 0) {
+		printf("wifi: PCIe: step 7: DBI did not map\n");
+		return;
+	}
+	/*
+	 * Everything up to here has been PARF, PHY and ELBI: registers of the controller itself, whose
+	 * clocks step 2 turned on. DBI is different -- it is the bridge to the endpoint's config space,
+	 * and a read of it while the controller has not finished coming up is not an error code but a
+	 * hang of the AXI bus, which takes the whole machine with it (the black screen after the first
+	 * run of this step). So it is behind its own switch: wifi_pcie=7 alone reads the controller's own
+	 * view of the link -- ELBI -- and stops; wifi_pcie_dbi=1 adds the endpoint's config header.
+	 */
+	{
+		uint32_t dbi_on = 0;
+		uint32_t elbi_now = rd(elbi);
+
+		PE_parse_boot_argn("wifi_pcie_dbi", &dbi_on, sizeof(dbi_on));
+		printf("wifi: PCIe: step 7: ELBI %#x (the controller's own view: bit 0 is its link-up)\n", elbi_now);
+		if ((elbi_now & 1u) == 0) {
+			printf("wifi: PCIe: the controller does not consider the link up: not reading DBI\n");
+			return;
+		}
+		if (dbi_on == 0) {
+			printf("wifi: PCIe: the link looks up; wifi_pcie_dbi=1 reads the endpoint's config header. Left "
+			    "alone until then: a DBI read of a controller that is not ready hangs the bus, not a register.\n");
+			return;
+		}
+	}
+	{
+		uint32_t id = rd(dbi + 0x00UL);
+		uint32_t class_rev = rd(dbi + 0x08UL);
+		uint32_t link_cap = rd(dbi + 0x70UL);
+		uint32_t link_ctl_status = rd(dbi + 0x74UL);
+		uint32_t status = link_ctl_status >> 16;
+
+		printf("wifi: PCIe: step 7: the endpoint at DBI %#lx\n", (unsigned long) PCIE_DBI_PA);
+		printf("wifi: PCIe:   vendor %#x, device %#x (want 17cb:1107)\n", id & 0xffffu, id >> 16);
+		printf("wifi: PCIe:   class %#x, revision %#x\n", class_rev >> 8, class_rev & 0xffu);
+		printf("wifi: PCIe:   link capabilities %#x; control %#x; status %#x (speed %u, width x%u)\n",
+		    link_cap, link_ctl_status & 0xffffu, status, status & 0xfu, (status >> 4) & 0x3fu);
+		if (id == 0xffffffffu || (id & 0xffffu) == 0xffffu) {
+			printf("wifi: PCIe: nothing answers behind the link (vendor id all ones): the endpoint is not up\n");
+			return;
+		}
+		if ((id & 0xffffu) != 0x17cb || (id >> 16) != 0x1107) {
+			printf("wifi: PCIe: that is not the Ace 5's radio (expected 17cb:1107): stopping before any BAR work\n");
+			return;
+		}
+	}
+	if (step < 8) return;
+
+	/*
+	 * Step 8: the address translation units, as the boot loader left them.
+	 *
+	 * The endpoint's own registers (MHI's doorbells and rings, where the firmware's image is
+	 * downloaded through) are memory in the endpoint's address space, and this CPU reaches them
+	 * only through an iATU window: base and limit on our side, target on theirs. Selecting a region
+	 * means writing the viewport, so the dump below reads whatever region is selected now rather
+	 * than picking one -- still no write, and it says whether the boot loader left a window that
+	 * reaches the radio at all, which is the next thing the MHI bring-up needs to know.
+	 *
+	 * Steps after this are the ones that write into the endpoint (iATU programming, then MHI: its
+	 * firmware image, the rings, and only then WMI over HTC and 802.11 itself), and they wait for
+	 * this dump: the target address of the window is the endpoint's BAR0, and where that is on this
+	 * SoC is exactly what this step reads back.
+	 */
+	{
+		uint32_t dbi_on = 0;
+
+		PE_parse_boot_argn("wifi_pcie_dbi", &dbi_on, sizeof(dbi_on));
+		if (dbi_on == 0) {
+			printf("wifi: PCIe: step 8: the iATU is behind the same switch as the rest of DBI "
+			    "(wifi_pcie_dbi=1); not read\n");
+			return;
+		}
+		printf("wifi: PCIe: step 8: iATU registers as they are (viewport %#x)\n", rd(dbi + 0x900UL));
+		for (unsigned offset = 0x900; offset <= 0x92c; offset += 4) {
+			printf("wifi: PCIe:   iATU %#03x = %#x\n", offset, rd(dbi + offset));
+		}
+		printf("wifi: PCIe:   ELBI %#x (bit 0 = link up in the controller's own view)\n", rd(elbi));
+	}
+	if (step < 9) return;
+
+	/*
+	 * Step 9: give ourselves a window onto the endpoint's registers.
+	 *
+	 * This is the first step that writes to the controller, so it writes nothing unless it is told
+	 * where: two boot arguments, both a physical address in hex --
+	 *
+	 *   wifi_pcie_cpu=0x...   an address range on this CPU that nothing else in this kernel uses
+	 *   wifi_pcie_tgt=0x...   the endpoint address that range is to mean (its BAR0)
+	 *   wifi_pcie_win_size=0x...  how many bytes, 64 KB if not given
+ *   wifi_pcie_dbi=1       step 7 also reads the endpoint's config header through DBI, and step 8 the
+ *                         iATU; without it those two steps read only ELBI and stop
+ *   wifi_pcie_dump=1      step 10 reads the endpoint's first 1 KB through the window of step 9
+ *
+ * The probe starts thirty seconds after the system is up (redwood_pcie_thread), so a session shorter
+ * than about 40 s never reaches it.
+	 *
+	 * Without them the step says what it would do and stops, which is the point: a window onto the
+	 * wrong range is a machine check, not an error code, and this driver has no way to try again
+	 * after one. The iATU is the controller's address translator: region 0 outbound takes a CPU
+	 * address in its base/limit pair and answers every access in it with a read or write to the
+	 * same offset at the target address in the endpoint -- that is how the MHI registers below are
+	 * reached at all.
+	 */
+	{
+		uint32_t win_cpu = 0, win_tgt = 0, win_size = 0x10000;
+
+		PE_parse_boot_argn("wifi_pcie_cpu", &win_cpu, sizeof(win_cpu));
+		PE_parse_boot_argn("wifi_pcie_tgt", &win_tgt, sizeof(win_tgt));
+		PE_parse_boot_argn("wifi_pcie_win_size", &win_size, sizeof(win_size));
+		if (win_cpu == 0 || win_tgt == 0) {
+			printf("wifi: PCIe: step 9: no window asked for; give wifi_pcie_cpu=<cpu phys> and "
+			    "wifi_pcie_tgt=<endpoint phys> (and wifi_pcie_win_size=<bytes>) to map the endpoint's "
+			    "registers. Stopping without writing anything.\n");
+			return;
+		}
+		if (win_size < 0x1000 || win_size > 0x1000000 || (win_size & 0xfff) != 0 ||
+		    ((win_cpu | win_tgt) & 0xfff) != 0) {
+			printf("wifi: PCIe: step 9: window %#x..%#x -> %#x is not page-aligned or is out of range: "
+			    "not programmed\n", win_cpu, win_cpu + win_size, win_tgt);
+			return;
+		}
+		printf("wifi: PCIe: step 9: region 0 outbound, %#x..%#x -> endpoint %#x\n", win_cpu,
+		    win_cpu + win_size - 1, win_tgt);
+		wr(dbi + 0x900UL, 0x80000000u);            /* viewport: outbound region 0 */
+		wr(dbi + 0x904UL, win_cpu);                /* lower base, our side */
+		wr(dbi + 0x908UL, 0);                      /* upper base */
+		wr(dbi + 0x90cUL, win_cpu + win_size - 1); /* limit */
+		wr(dbi + 0x910UL, 0);                      /* control 1: off while it is set up */
+		wr(dbi + 0x914UL, win_tgt);                /* lower target, the endpoint */
+		wr(dbi + 0x918UL, 0);                      /* upper target */
+		wr(dbi + 0x910UL, 1u << 31);               /* and on */
+		wr(dbi + 0x920UL, 0);                      /* control 2 */
+		settle();
+		printf("wifi: PCIe: step 9: read back -- viewport %#x, base %#x, limit %#x, target %#x, control %#x\n",
+		    rd(dbi + 0x900UL), rd(dbi + 0x904UL), rd(dbi + 0x90cUL), rd(dbi + 0x914UL), rd(dbi + 0x910UL));
+	}
+	if (step < 10) return;
+
+	/*
+	 * Step 10: what is at the window's first 1 KB -- the MHI registers.
+	 *
+	 * Dumped rather than decoded on purpose. Which offset holds the doorbell array, which holds the
+	 * configuration word and which holds the channel status depends on the MHI revision the firmware
+	 * implements, and this port has no documentation for the WCN7850's: the dump tells us, and the
+	 * first word being a sane capability word (not 0xffffffff, which is what an unmapped window of a
+	 * dead endpoint answers) is what says the window works. The firmware download, the rings and WMI
+	 * come after this dump is read; every one of them writes into the endpoint.
+	 */
+	{
+		uint32_t win_cpu = 0, win_size = 0x10000, dump = 0;
+		vm_offset_t window;
+
+		PE_parse_boot_argn("wifi_pcie_cpu", &win_cpu, sizeof(win_cpu));
+		PE_parse_boot_argn("wifi_pcie_win_size", &win_size, sizeof(win_size));
+		PE_parse_boot_argn("wifi_pcie_dump", &dump, sizeof(dump));
+		if (win_cpu == 0 || win_size < 0x400) {
+			printf("wifi: PCIe: step 10: no window (see step 9)\n");
+			return;
+		}
+		if (dump == 0) {
+			printf("wifi: PCIe: step 10: the window is programmed; wifi_pcie_dump=1 reads it. Left alone "
+			    "until then: a read of a window that points somewhere wrong comes back as a machine "
+			    "check, not as an error.\n");
+			return;
+		}
+		window = ml_io_map(win_cpu, win_size);
+		if (window == 0) {
+			printf("wifi: PCIe: step 10: the window at %#x did not map\n", win_cpu);
+			return;
+		}
+		printf("wifi: PCIe: step 10: the endpoint's first 1 KB through %#x\n", win_cpu);
+		for (unsigned offset = 0; offset < 0x400; offset += 16) {
+			printf("wifi: PCIe:   +%03x = %08x %08x %08x %08x\n", offset, rd(window + offset),
+			    rd(window + offset + 4), rd(window + offset + 8), rd(window + offset + 12));
+		}
+		printf("wifi: PCIe: all zero or all ones everywhere means the window does not reach the endpoint; "
+		    "a few words with values in them mean it does, and the MHI rings are the next thing to set up\n");
+	}
+}
+
