@@ -13,6 +13,10 @@
 #include <sys/systm.h>
 #include <sys/uio.h>
 #include <pexpert/pexpert.h>
+#include <mach/vm_param.h>
+#include <vm/memory_types.h>
+extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int wimg);
+#include "giulia_pcie.h"
 
 #define TOUCH_QUEUE     512             /* records; a power of two */
 
@@ -207,6 +211,183 @@ static const struct cdevsw touch_cdevsw = {
 
 extern void giulia_s3910_init(void);
 
+/* whatever the PCIe steps last concluded, for the battery thread to print (its lines do reach
+ * the log the loader can read, the pcie steps' own ones do not) */
+int redwood_pcie_marker = -1;
+
+
+/* The PCIe steps run here, a few seconds after the system is up, so that what they find is in the
+ * log when it is read (pcie_delay=SECONDS, 20 by default). */
+static void
+pcie_thread(__unused void *parameter, __unused wait_result_t result)
+{
+	uint32_t delay = 20;
+
+	PE_parse_boot_argn("pcie_delay", &delay, sizeof(delay));
+	delay_for_interval(delay * 1000, NSEC_PER_MSEC);
+	printf("pcie: the steps begin %u seconds in\n", delay);
+	/* Repeatedly: the log is a ring of the last kilobytes, so the last copy of this is the one
+	 * that is there to read. */
+	for (unsigned n = 0; n < 12; n++) {
+		printf("pcie: tick %u\n", n);
+		a750_pcie_step1();
+		delay_for_interval(10 * 1000, NSEC_PER_MSEC);
+	}
+}
+
+
+/* The WLAN rails are asked for here, a few seconds in: the sequencer takes a request and answers
+ * nothing at the very start of the boot (steps that run later always got their answer). */
+static void
+pcie_late_thread(__unused void *parameter, __unused wait_result_t result)
+{
+	uint32_t delay = 20;
+
+	PE_parse_boot_argn("pcie_late", &delay, sizeof(delay));
+	delay_for_interval(delay * 1000, NSEC_PER_MSEC);
+	printf("pcie: the WLAN supplies are asked for %u seconds in\n", delay);
+	a750_pcie_wlan_power();
+}
+
+
+/* The PCIe steps cannot run where the drivers initialise: delay_for_interval does not work yet and
+ * the kernel simply stops there (seen: the log froze right after the buttons). They run from a
+ * thread once the system is up, pcie_delay seconds in (25 by default). */
+static void
+pcie_dispatch(void)
+{
+uint32_t pcie = 0;
+	bool parsed = PE_parse_boot_argn("pcie", &pcie, sizeof(pcie));
+
+		printf("redwood-input: the pcie boot argument: parsed %d, value %u\n", parsed, pcie);
+		if (parsed && pcie == 390) {
+			a750_pcie_is_link_up();
+		} else if (parsed && pcie == 335) {
+			a750_pcie_perst_panic();
+		} else if (parsed && pcie == 361) {
+			a750_pcie_pin_via_battery();
+		} else if (parsed && pcie == 360) {
+			a750_pcie_pin_log();
+		} else if (parsed && pcie == 355) {
+			a750_pcie_pin_sweep();
+		} else if (parsed && pcie >= 350 && pcie <= 352) {
+			a750_pcie_pin_only(pcie - 350);
+		} else if (parsed && pcie == 340) {
+			a750_pcie_perst_first();
+		} else if (parsed && pcie == 330) {
+			a750_pcie_perst_only();
+		} else if (parsed && pcie == 320) {
+			a750_pcie_unixnu_order();
+		} else if (parsed && pcie == 300) {
+			a750_pcie_cmddb_dump();
+		} else if (parsed && pcie == 280) {
+			a750_pcie_full_with_perst();
+		} else if (parsed && pcie == 270) {
+			a750_pcie_vendor_link();
+		} else if (parsed && pcie == 260) {
+			a750_pcie_sm_bring_up();
+		} else if (parsed && pcie == 250) {
+			a750_pcie_with_perst();
+		} else if (parsed && pcie == 240) {
+			a750_pcie_staged_bring_up();
+		} else if (parsed && pcie >= 231 && pcie <= 239) {
+			a750_pcie_one_rail(pcie - 230);
+		} else if (parsed && pcie == 220) {
+			a750_pcie_rails_only();
+		} else if (parsed && pcie == 200) {
+			a750_pcie_wlan_power();
+			delay_for_interval(50, NSEC_PER_MSEC);
+			a750_pcie_perst_sequence();
+		} else if (parsed && pcie == 191) {
+			a750_pcie_never_write_ltssm();
+		} else if (parsed && pcie == 190) {
+			a750_pcie_wlan_power();
+			delay_for_interval(20, NSEC_PER_MSEC);
+			a750_pcie_step1();
+			delay_for_interval(5, NSEC_PER_MSEC);
+			a750_pcie_dbi_diag();
+		} else if (parsed && pcie == 180) {
+			a750_pcie_vendor_order();
+		} else if (parsed && pcie == 172) {
+			a750_pcie_wlan_power();
+			delay_for_interval(20, NSEC_PER_MSEC);
+			a750_pcie_sm_write();
+			delay_for_interval(20, NSEC_PER_MSEC);
+			a750_pcie_after_sm();
+			delay_for_interval(10, NSEC_PER_MSEC);
+			a750_pcie_dbi_base();
+		} else if (parsed && pcie == 171) {
+			a750_pcie_wlan_power();
+			delay_for_interval(20, NSEC_PER_MSEC);
+			a750_pcie_sm_write();
+			delay_for_interval(20, NSEC_PER_MSEC);
+			a750_pcie_after_sm();
+		} else if (parsed && pcie == 170) {
+			a750_pcie_wlan_power();
+			delay_for_interval(20, NSEC_PER_MSEC);
+			a750_pcie_sm_write();
+		} else if (parsed && pcie == 160) {
+			a750_pcie_full_bring_up();
+		} else if (parsed && pcie == 152) {
+			a750_pcie_link_no_gpio();
+		} else if (parsed && pcie == 151) {
+			a750_pcie_gpio_read();
+		} else if (parsed && pcie == 150) {
+			a750_pcie_bring_up();
+		} else if (parsed && pcie == 140) {
+			a750_pcie_rsc_test();
+		} else if (parsed && pcie == 130) {
+			a750_pcie_compare();
+		} else if (parsed && pcie == 120) {
+			/* at boot, synchronously: that is the path that gets an answer from the sequencer */
+			a750_pcie_wlan_power();
+		} else if (parsed && pcie == 111) {
+			a750_pcie_cmddb_list();
+		} else if (parsed && pcie == 110) {
+			a750_pcie_wlan_probe();
+		} else if (parsed && pcie == 106) {
+			a750_pcie_start_link();
+		} else if (parsed && pcie == 103) {
+			a750_pcie_link_read();
+		} else if (parsed && pcie == 102) {
+			a750_pcie_sweep();
+		} else if (parsed && pcie == 101) {
+			a750_pcie_probe_only();
+		} else if (parsed && pcie >= 100) {
+			/* One small thing at a time: 100 means map and read only. */
+			a750_pcie_read_only();
+		} else if (parsed && pcie) {
+			/* Here, at boot: the log is a ring of the last kilobytes, so its steps are read
+			 * back from the ring early (or from the loader) instead of late. */
+			a750_pcie_step1();
+			if (pcie >= 2) {
+				a750_pcie_step2();
+			}
+			if (pcie >= 3) {
+				a750_pcie_step3();
+			}
+			if (pcie >= 4) {
+				a750_pcie_step4();
+			}
+			if (pcie == 51) {
+				a750_pcie_step5a();
+			} else if (pcie >= 5) {
+				a750_pcie_step5();
+			}
+		}
+}
+
+static void
+pcie_boot_thread(__unused void *parameter, __unused wait_result_t result)
+{
+	uint32_t delay = 25;
+
+	PE_parse_boot_argn("pcie_delay", &delay, sizeof(delay));
+	delay_for_interval(delay * 1000, NSEC_PER_MSEC);
+	printf("pcie: running the steps now\n");
+	pcie_dispatch();
+}
+
 void
 redwood_input_init(void)
 {
@@ -224,6 +405,17 @@ redwood_input_init(void)
 	redwood_battery_init();
 	redwood_ufs_init();
 	redwood_net_init();
+	{
+		uint32_t want = 0;
+
+		if (PE_parse_boot_argn("pcie", &want, sizeof(want)) && want != 0) {
+			thread_t t;
+
+			if (kernel_thread_start(pcie_boot_thread, NULL, &t) == KERN_SUCCESS) {
+				thread_deallocate(t);
+			}
+		}
+	}
 	redwood_adreno_init();
 	redwood_wifi_init();
 	redwood_adsp_init();

@@ -19,9 +19,10 @@ import zlib
 
 ATTEMPTS = 20
 
-URL = ('https://updates.cdn-apple.com/2023SpringFCS/fullrestores/032-85130/6AB0D10A-8AF9-4F6C-8CF5-A1B315CABE88/'
-       'iPhone10,3,iPhone10,6_16.5_20F66_Restore.ipsw')
-SIZE = 6165698198
+URL = os.environ.get('IPSW_URL') or (
+    'https://updates.cdn-apple.com/2023SpringFCS/fullrestores/032-85130/6AB0D10A-8AF9-4F6C-8CF5-A1B315CABE88/'
+    'iPhone10,3,iPhone10,6_16.5_20F66_Restore.ipsw')
+SIZE = int(os.environ.get('IPSW_SIZE') or 6165698198)
 
 
 def fetch(start, end):

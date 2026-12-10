@@ -2567,10 +2567,18 @@ group_of(struct eagl *e, GLuint texture)
 }
 
 /* Our programs for it, made the first time. */
+/* gl_nogroup=1: CoreAnimation draws its vibrant layers itself (our cover/over programs off),
+ * to tell a black cover that comes from them from one that comes from what CA drew. */
+static bool gl_no_group;
+
 static bool
 group_programs(struct eagl *e)
 {
 	GLint good = 0, good2 = 0, good3 = 0;
+
+	if (gl_no_group) {
+		return false;
+	}
 
 	if (e->group_cover != 0 || e->group_failed) {
 		return !e->group_failed;
@@ -4075,6 +4083,9 @@ install(void)
 
 	/* the kernel's boot-args are where a run is told things */
 	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0) {
+		if (strstr(arguments, "gl_nogroup=1") != NULL) {
+			gl_no_group = true;
+		}
 		if ((argument = strstr(arguments, "gltrace=")) != NULL) {
 			trace_last = trace_first = (unsigned)strtoul(argument + 8, (char **)&argument, 10);
 			if (*argument == '-') {

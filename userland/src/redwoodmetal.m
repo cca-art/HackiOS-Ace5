@@ -99,6 +99,7 @@
 #include "redwood_drawable.h"
 #include <stdarg.h>
 #include <stdio.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/sysctl.h>
@@ -1127,6 +1128,586 @@ struct gem_close { uint32_t handle, pad; };
 			length:(NSUInteger)length;
 @end
 
+#ifdef REDWOOD_M2V
+/*
+ * UniXNU's Metal on Vulkan (NativeBridgeMetalFrontend.h): the device is AdrenoMetal's frontend over
+ * metal2vulkan over Turnip, linked in by userland/build.sh M2V=1 (tools/mk-m2v.sh made the two objects,
+ * tools/mk-turnip.sh the Vulkan driver). Its own objects answer Metal; what the frontend leaves to
+ * _MTLDevice is -targetDeviceInfo, which this device's method answers (Apple's pipeline cache reads it
+ * and a NULL there is fatal), so that one is grafted onto the m2v device's class.
+ */
+extern id native_bridge_metal_open(const char *loader, const char *cache, uint64_t registryID,
+    void (*missing)(const char *, const char *)) __attribute__((weak_import));
+extern const void *(*native_bridge_metal_variant_hook)(const char *, const char *, const char *,
+    int, size_t *) __attribute__((weak_import));
+extern size_t native_bridge_metal_status(char *out, size_t size) __attribute__((weak_import));
+extern uint64_t native_bridge_metal_first_problem(char *out, size_t size) __attribute__((weak_import));
+
+static void
+rw_m2v_missing(const char *cls, const char *sel)
+{
+	rw_print("metal2vulkan: no -[%s %s]\n", cls, sel);
+}
+
+static int
+rw_boot_arg(const char *needle)
+{
+	char args[1024] = "";
+	size_t size = sizeof(args) - 1;
+	const char *at;
+
+	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
+		return 0;
+	}
+	at = strstr(args, needle);
+	return at != NULL && (at == args || at[-1] == ' ');
+}
+
+/* m2v_skip=<name>: this process keeps the driver of its own instead of metal2vulkan, for
+ * the boot that measures what one process on the Metal road does without the other. */
+static int
+rw_m2v_skipped(void)
+{
+	char args[1024] = "";
+	size_t size = sizeof(args) - 1;
+	const char *at;
+
+	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
+		return 0;
+	}
+	if ((at = strstr(args, "m2v_skip=")) == NULL) {
+		return 0;
+	}
+	at += strlen("m2v_skip=");
+	{
+		const char *name = getprogname();
+		size_t len = strcspn(at, " ");
+
+		if (name != NULL && strlen(name) == len && strncmp(at, name, len) == 0) {
+			rw_print("metal2vulkan: skipped for %s (m2v_skip=)\n", name);
+			return 1;
+		}
+	}
+	return 0;
+}
+
+/* m2v_tu_debug=<flags>: Turnip's own TU_DEBUG for this process (`sysmem`, `gmem`, `perf`, ...),
+ * set before the driver is opened -- which is when Turnip reads it. */
+static void
+rw_m2v_tu_debug(void)
+{
+	char args[1024] = "";
+	size_t size = sizeof(args) - 1;
+	const char *at;
+
+	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
+		return;
+	}
+	if ((at = strstr(args, "m2v_tu_debug=")) == NULL) {
+		return;
+	}
+	at += strlen("m2v_tu_debug=");
+	{
+		size_t len = strcspn(at, " ");
+		char flags[128];
+
+		if (len >= sizeof(flags)) {
+			len = sizeof(flags) - 1;
+		}
+		memcpy(flags, at, len);
+		flags[len] = 0;
+		if (setenv("TU_DEBUG", flags, 1) == 0) {
+			rw_print("metal2vulkan: TU_DEBUG=%s\n", flags);
+		}
+	}
+}
+
+/* m2v_msaa=1: real multisampling. m2v's frontend degrades every render target to one sample
+ * (NATIVE_METAL_SINGLE_SAMPLE, "all clients use one sample by default") and emulates what
+ * MultisampleResolve asks for with copies; the Adreno 750 does four samples in hardware. */
+static void
+rw_m2v_msaa(void)
+{
+	char args[1024] = "";
+	size_t size = sizeof(args) - 1;
+
+	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
+		return;
+	}
+	if (strstr(args, "m2v_msaa=1") == NULL) {
+		return;
+	}
+	if (setenv("NATIVE_METAL_SINGLE_SAMPLE", "0", 1) == 0) {
+		rw_print("metal2vulkan: multisampling on (NATIVE_METAL_SINGLE_SAMPLE=0)\n");
+	}
+}
+
+/* m2v_norecycle=1: no texture recycling. A parked image's memory is handed to the next texture of
+ * the same making with its texels as they were; Metal's own driver zeroes a new texture, so
+ * whatever CoreAnimation leaves unwritten shows the earlier tenant's pixels. */
+static void
+rw_m2v_norecycle(void)
+{
+	char args[1024] = "";
+	size_t size = sizeof(args) - 1;
+
+	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
+		return;
+	}
+	if (strstr(args, "m2v_norecycle=1") == NULL) {
+		return;
+	}
+	if (setenv("M2V_NO_RECYCLE", "1", 1) == 0) {
+		rw_print("metal2vulkan: texture recycling off (M2V_NO_RECYCLE=1)\n");
+	}
+}
+
+/* m2v_nointerlock=1: no fragment-shader pixel interlock. The interlock form of framebuffer fetch
+ * reads and writes the attachment as a storage image; withheld, the runtime takes every fetch
+ * through its input-attachment form (a scratch copied in before the pass and back after it). */
+static void
+rw_m2v_nointerlock(void)
+{
+	char args[1024] = "";
+	size_t size = sizeof(args) - 1;
+
+	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
+		return;
+	}
+	if (strstr(args, "m2v_nointerlock=1") == NULL) {
+		return;
+	}
+	if (setenv("M2V_WITHHOLD_INTERLOCK", "1", 1) == 0) {
+		rw_print("metal2vulkan: pixel interlock withheld (M2V_WITHHOLD_INTERLOCK=1)\n");
+	}
+}
+
+/* (defined below: the variant of a CoreAnimation uber shader that a pipeline's label names) */
+static const void *rw_ca_variant(const char *name, const char *label, const char *pipeline,
+    int vertex, size_t *length);
+
+/*
+ * The m2v device, or nil. Asked once: Metal's own init runs for more than one object, and a second
+ * Turnip device in the same process is not what any of this was measured with.
+ *
+ * But not every process's first ask is answered: the window server and SpringBoard both want a
+ * device at boot, and the one that comes behind the other's bring-up gets VK_ERROR_UNKNOWN (-13)
+ * from Turnip's open -- measured on 9 November, with the window server on the Metal road and every
+ * SpringBoard of that boot refused, which then died on MPSImageGaussianBlur's "Failed to get
+ * MPSDevice" and took the desktop down with it. So ask again, as m2v_test does: the GPU is the same
+ * one, and the kernel's service answers once its owner is awake.
+ */
+static id
+rw_m2v_device(void)
+{
+	static id device;
+	static int asked;
+
+	if (!asked) {
+		asked = 1;
+		if (native_bridge_metal_open != NULL && rw_boot_arg("metal_m2v=1") && !rw_m2v_skipped()) {
+			/* CoreAnimation's uber shaders: the variant each pipeline's label names, in place of
+			 * the one module its function carries (rw_ca_variant). */
+			if (&native_bridge_metal_variant_hook != NULL) {
+				native_bridge_metal_variant_hook = rw_ca_variant;
+			}
+			rw_m2v_tu_debug();
+			rw_m2v_norecycle();
+			rw_m2v_nointerlock();
+			rw_m2v_msaa();
+			for (unsigned attempt = 1; attempt <= 80 && device == nil; attempt++) {
+				char why[512] = "";
+
+				device = native_bridge_metal_open("/redwood/lib/libvulkan_freedreno.dylib",
+				    "/private/var/tmp/m2v", 0, rw_m2v_missing);
+				if (device == nil) {
+					if (&native_bridge_metal_status != NULL &&
+					    native_bridge_metal_status(why, sizeof(why)) != 0) {
+						rw_print("metal2vulkan: attempt %u: no device yet -- %.300s\n",
+						    attempt, why);
+					} else {
+						rw_print("metal2vulkan: attempt %u: no device yet\n", attempt);
+					}
+					usleep(500000);
+				}
+			}
+			if (device == nil && &native_bridge_metal_first_problem != NULL) {
+				char first[512] = "";
+
+				if (native_bridge_metal_first_problem(first, sizeof(first)) != 0) {
+					rw_print("metal2vulkan: first problem: %.400s\n", first);
+				}
+			}
+			rw_print("metal2vulkan: %s\n", device != nil ? [[device name] UTF8String] :
+			    "no device after 80 attempts / 40 s");
+		}
+	}
+	return device;
+}
+
+/*
+ * CoreAnimation's shaders, chosen (ported from HakiOS's HakiosMetalCA.m: hm_ca_* and
+ * hm_m2v_variant).
+ *
+ * QuartzCore on this image carries default.pipelinelib beside default.metallib: the library's
+ * "functions" file holds, as AIR, one module per function its pipelines use -- the four uber
+ * shaders (fixed_vert_lph_gen, fixed_vert_lph_spc, fixed_frag_lph_cpf, fixed_frag_lph_cph)
+ * each already specialised for one set of CoreAnimation's constants -- and pipelines.desc names
+ * them: section 1 the label of each function, in the order of the functions file, and section 7
+ * each pipeline's label with the labels of its two functions. Apple's driver compiles the variant
+ * a pipeline's label names; the frontend asks this plug-in for it instead
+ * (native_bridge_metal_variant_hook, NativeBridgeMetalFrontend.mm: variantFunction()).
+ *
+ * Without it every pipeline of an uber shader compiled from one variant: opaque content comes
+ * out and the translucent layers do not -- the backdrop behind the icons' labels, the widgets'
+ * and the dock's blurred material all drew black on the Metal desktop (9 November).
+ */
+#define RW_CA_PIPELINELIB "/System/Library/Frameworks/QuartzCore.framework/default.pipelinelib"
+
+static NSData *rw_ca_functions;                /* the functions file, mapped */
+static NSMutableDictionary *rw_ca_variants;    /* function label -> NSData of its module */
+static NSMutableDictionary *rw_ca_pipelines;   /* draw label -> @[vertex label, fragment label] */
+static NSMutableDictionary *rw_ca_frag_vert;   /* fragment label -> the vertex label its pipelines have */
+static int rw_ca_loaded;
+static bool rw_ca_nearest_wanted;   /* ca_variants=nearest: guess one where the label is not in the library */
+
+/* (memmem is not on Darwin) */
+static const void *
+rw_memmem(const void *hay, size_t hayLen, const void *needle, size_t needleLen)
+{
+	const uint8_t *h = hay, *n = needle;
+
+	for (size_t i = 0; needleLen != 0 && i + needleLen <= hayLen; i++) {
+		if (h[i] == n[0] && memcmp(h + i, n, needleLen) == 0) {
+			return h + i;
+		}
+	}
+	return NULL;
+}
+
+/* The one function's bitcode: the bitcode section at +0x48, plus the function's OFFT, MDSZ long. */
+static NSData *
+rw_ca_module(const uint8_t *lib, size_t size)
+{
+	uint64_t funcs, bc;
+	uint32_t entry;
+
+	if (size < 0x58 || memcmp(lib, "MTLB", 4) != 0) {
+		return nil;
+	}
+	memcpy(&funcs, lib + 0x18, 8);
+	memcpy(&bc, lib + 0x48, 8);
+	if (funcs + 8 > size) {
+		return nil;
+	}
+	memcpy(&entry, lib + funcs + 4, 4);
+	for (uint64_t q = funcs + 8, end = funcs + 4 + entry, offt = ~0ull, mdsz = 0;
+	    q + 6 <= end && q + 6 <= size;) {
+		uint16_t len;
+
+		if (memcmp(lib + q, "ENDT", 4) == 0) {
+			break;
+		}
+		memcpy(&len, lib + q + 4, 2);
+		if (memcmp(lib + q, "OFFT", 4) == 0 && len == 24 && q + 6 + 24 <= size) {
+			memcpy(&offt, lib + q + 6 + 16, 8);
+		} else if (memcmp(lib + q, "MDSZ", 4) == 0 && len == 8 && q + 6 + 8 <= size) {
+			memcpy(&mdsz, lib + q + 6, 8);
+		}
+		q += 6 + len;
+		if ((offt != ~0ull && mdsz != 0) && bc + offt + mdsz <= size) {
+			return [NSData dataWithBytes:lib + bc + offt length:(NSUInteger)mdsz];
+		}
+	}
+	return nil;
+}
+
+/* pipelines.desc's labels and the functions file's modules: the work of the load below. */
+static void
+rw_ca_load_once(void)
+{
+	NSData *desc;
+	const uint8_t *d, *f;
+	size_t dn, fn, at = 0;
+	uint32_t sections = 0, off[16] = { 0 }, n;
+	NSMutableArray *labels;
+
+	desc = [NSData dataWithContentsOfFile:@RW_CA_PIPELINELIB "/pipelines.desc"];
+	rw_ca_functions = [[NSData alloc] initWithContentsOfFile:@RW_CA_PIPELINELIB "/functions"
+	    options:NSDataReadingMappedIfSafe error:NULL];
+	rw_ca_variants = [[NSMutableDictionary alloc] init];
+	rw_ca_pipelines = [[NSMutableDictionary alloc] init];
+	rw_ca_frag_vert = [[NSMutableDictionary alloc] init];
+	labels = [NSMutableArray array];
+	if (desc == nil || rw_ca_functions == nil || (dn = [desc length]) < 8) {
+		rw_print("CoreAnimation's pipeline library is not at " RW_CA_PIPELINELIB
+		    ": every uber shader keeps its own module\n");
+		return;
+	}
+	d = [desc bytes];
+	memcpy(&sections, d, 4);
+	if (sections > 16 || 4 + 4 * sections > dn) {
+		return;
+	}
+	memcpy(off, d + 4, 4 * sections);
+
+	/* section 1: the functions' labels, in the order of the functions file */
+	if (sections > 7 && off[1] + 4 <= dn) {
+		memcpy(&n, d + off[1], 4);
+		for (uint32_t i = 0; i < n && off[1] + 8 + 4 * i <= dn; i++) {
+			uint32_t r;
+
+			memcpy(&r, d + off[1] + 4 + 4 * i, 4);
+			if (off[1] + r + 16 < dn) {
+				const char *label = (const char *)d + off[1] + r + 16;
+				size_t left = dn - off[1] - r - 16;
+
+				[labels addObject:[NSString stringWithUTF8String:strnlen(label, left) < 200 ?
+				    label : ""]];
+			}
+		}
+	}
+
+	/* the functions file: one metallib after another, in that order */
+	f = [rw_ca_functions bytes];
+	fn = [rw_ca_functions length];
+	for (NSUInteger i = 0; i < [labels count]; i++) {
+		const uint8_t *m = at < fn ? rw_memmem(f + at, fn - at, "MTLB", 4) : NULL;
+		uint64_t total;
+		NSData *module;
+
+		if (m == NULL || (size_t)(m - f) + 0x18 > fn) {
+			break;
+		}
+		memcpy(&total, m + 0x10, 8);
+		if ((size_t)(m - f) + total > fn) {
+			break;
+		}
+		if ((module = rw_ca_module(m, (size_t)total)) != nil) {
+			rw_ca_variants[labels[i]] = module;
+		}
+		at = (size_t)(m - f) + (size_t)total;
+	}
+
+	/* section 7: each pipeline's label with its functions' (draw, vert, frag) */
+	if (sections > 8 && off[7] + 4 <= dn) {
+		memcpy(&n, d + off[7], 4);
+		for (uint32_t i = 0; i < n && off[7] + 8 + 4 * i <= dn; i++) {
+			uint32_t r, next = i + 1 < n ? 0 : off[8] - off[7];
+			NSString *draw = nil, *vert = nil, *frag = nil;
+
+			memcpy(&r, d + off[7] + 4 + 4 * i, 4);
+			if (i + 1 < n) {
+				memcpy(&next, d + off[7] + 4 + 4 * (i + 1), 4);
+			}
+			for (uint32_t q = r; q + 24 < next && off[7] + q + 24 < dn; q++) {
+				const char *str = (const char *)d + off[7] + q;
+
+				if (strncmp(str, "com.apple.coreanimation.", 24) != 0) {
+					continue;
+				}
+				NSString *label = [NSString stringWithUTF8String:str];
+
+				if ([label hasPrefix:@"com.apple.coreanimation.draw."]) {
+					draw = label;
+				} else if ([label hasPrefix:@"com.apple.coreanimation.vert."]) {
+					vert = label;
+				} else if ([label hasPrefix:@"com.apple.coreanimation.frag."]) {
+					frag = label;
+				}
+				q += (uint32_t)strlen(str);
+			}
+			if (draw != nil && vert != nil) {
+				rw_ca_pipelines[draw] = frag != nil ? @[vert, frag] : @[vert];
+				if (frag != nil) {
+					rw_ca_frag_vert[frag] = vert;
+				}
+			}
+		}
+	}
+	rw_print("metal2vulkan: CoreAnimation's shaders: %lu labelled variants of its uber shaders, "
+	    "%lu pipelines\n", (unsigned long)[rw_ca_variants count],
+	    (unsigned long)[rw_ca_pipelines count]);
+}
+
+/* The load, once, for the thread that asks first: CoreAnimation makes its pipelines on more than
+ * one thread, and half a dictionary is worse than none. */
+static void
+rw_ca_load(void)
+{
+	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+
+	pthread_mutex_lock(&lock);
+	if (!rw_ca_loaded) {
+		rw_ca_load_once();
+		rw_ca_loaded = 1;
+	}
+	pthread_mutex_unlock(&lock);
+}
+
+/*
+ * The nearest variant to a fragment function the library does not have. CoreAnimation makes
+ * pipelines at run time that no precompiled one is: TimgA2S1Xhf_Ixrg (an opaque image, for a
+ * compositing filter) or TimgBdsoA2Xhfn_Isrc (darkenSourceOver, the status bar's legibility
+ * gradient); compiled from one variant they draw something else altogether (HakiOS measured the
+ * first drawing nothing and the second solid white, 4 November). A label is
+ * T(what is sampled) B(the blend) A(the varyings) S(a second sampler) X(flags)_(the inputs): what
+ * is sampled, the blend and the varyings must be the same, or it is another program. Then the
+ * fewest inputs changed, and a flag left out before a flag added.
+ */
+static NSString *
+rw_ca_nearest(NSString *frag)
+{
+	static NSMutableDictionary *told;
+	static NSRegularExpression *form;
+	static NSString *const prefix = @"com.apple.coreanimation.frag.";
+	NSString *best = nil;
+	NSInteger bestCost = NSIntegerMax;
+
+	if (![frag hasPrefix:prefix]) {
+		return nil;
+	}
+	if (form == nil) {
+		form = [[NSRegularExpression alloc] initWithPattern:@"^(T[a-z0-9]{3})?(B[a-z]{3})?"
+		    "(D[a-z]{2})?(A[0-9])(S[0-9])?(L[a-z]{2})?X([a-z]*)((?:_[A-Za-z0-9]+)*)$"
+		    options:0 error:NULL];
+		told = [[NSMutableDictionary alloc] init];
+	}
+	NSString *(^part)(NSTextCheckingResult *, NSUInteger, NSString *) =
+	    ^NSString *(NSTextCheckingResult *m, NSUInteger i, NSString *of) {
+		NSRange r = [m rangeAtIndex:i];
+
+		return r.location == NSNotFound ? @"" : [of substringWithRange:r];
+	};
+	NSString *want = [frag substringFromIndex:[prefix length]];
+	NSTextCheckingResult *w = [form firstMatchInString:want options:0
+	    range:NSMakeRange(0, [want length])];
+
+	if (w == nil) {
+		return nil;
+	}
+	for (NSString *candidate in rw_ca_frag_vert) {
+		NSString *have;
+		NSTextCheckingResult *h;
+		BOOL same;
+		NSInteger cost = 0;
+		NSString *wantFlags, *haveFlags;
+		NSArray *wantIn, *haveIn;
+
+		if (![candidate hasPrefix:prefix] || rw_ca_variants[candidate] == nil) {
+			continue;
+		}
+		have = [candidate substringFromIndex:[prefix length]];
+		h = [form firstMatchInString:have options:0 range:NSMakeRange(0, [have length])];
+		same = h != nil;
+		for (NSUInteger i = 1; same && i <= 6; i++) {
+			same = [part(w, i, want) isEqualToString:part(h, i, have)];
+		}
+		if (!same) {
+			continue;
+		}
+		wantFlags = part(w, 7, want);
+		haveFlags = part(h, 7, have);
+		wantIn = [part(w, 8, want) componentsSeparatedByString:@"_"];
+		haveIn = [part(h, 8, have) componentsSeparatedByString:@"_"];
+		if ([wantIn count] != [haveIn count]) {
+			continue;
+		}
+		for (NSUInteger i = 0; i < [wantIn count]; i++) {
+			cost += [wantIn[i] isEqualToString:haveIn[i]] ? 0 :
+			    100 + labs((long)[haveIn[i] length] - (long)[wantIn[i] length]);
+		}
+		for (NSUInteger i = 0; i < [wantFlags length]; i++) {
+			cost += [haveFlags rangeOfString:[wantFlags substringWithRange:NSMakeRange(i, 1)]]
+			    .location == NSNotFound ? 3 : 0;
+		}
+		for (NSUInteger i = 0; i < [haveFlags length]; i++) {
+			cost += [wantFlags rangeOfString:[haveFlags substringWithRange:NSMakeRange(i, 1)]]
+			    .location == NSNotFound ? 10 : 0;
+		}
+		if (cost < bestCost || (cost == bestCost && [candidate compare:best] == NSOrderedAscending)) {
+			best = candidate;
+			bestCost = cost;
+		}
+	}
+	if (told[frag] == nil) {
+		told[frag] = @YES;
+		rw_print("metal2vulkan: CoreAnimation's %s is not in the library: %s stands in for it\n",
+		    [want UTF8String], best != nil ?
+		    [[best substringFromIndex:[prefix length]] UTF8String] : "nothing of the same kind");
+	}
+	return best;
+}
+
+/* The module to compile for the function a pipeline asked for (the variant its label names). */
+static const void *
+rw_ca_variant(const char *name, const char *label, const char *pipeline, int vertex,
+    size_t *length)
+{
+	static dispatch_once_t bootOnce;
+	static bool disabled;
+	static unsigned said;
+	NSString *chosen = nil, *flabel, *plabel;
+	NSData *variant = nil;
+
+	dispatch_once(&bootOnce, ^{
+		char args[1024] = "";
+		size_t size = sizeof(args) - 1;
+
+		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0) {
+			if (strstr(args, "ca_variants=off") != NULL) {
+				disabled = true;
+			} else if (strstr(args, "ca_variants=nearest") != NULL) {
+				rw_ca_nearest_wanted = true;
+			}
+		}
+	});
+	if (disabled || name == NULL || strncmp(name, "fixed_", 6) != 0) {
+		return NULL;
+	}
+	rw_ca_load();
+	flabel = label != NULL ? @(label) : nil;
+	plabel = pipeline != NULL ? @(pipeline) : nil;
+	if (flabel != nil && (variant = rw_ca_variants[flabel]) != nil) {
+		chosen = flabel;
+	} else if (plabel != nil && rw_ca_pipelines[plabel] != nil) {
+		NSArray *pair = rw_ca_pipelines[plabel];
+
+		chosen = vertex ? pair[0] : ([pair count] > 1 ? pair[1] : nil);
+		variant = chosen != nil ? rw_ca_variants[chosen] : nil;
+	} else if (plabel != nil && [plabel hasPrefix:@"com.apple.coreanimation.draw."]) {
+		/* a pipeline CoreAnimation makes at run time, which the library does not name: its
+		 * fragment function is the spec after the first '_', and its vertex one the vertex
+		 * every pipeline of that fragment function has. */
+		NSString *spec = [plabel substringFromIndex:[@"com.apple.coreanimation.draw." length]];
+		NSRange under = [spec rangeOfString:@"_"];
+		NSString *frag = under.location != NSNotFound ?
+		    [@"com.apple.coreanimation.frag." stringByAppendingString:
+		    [spec substringFromIndex:NSMaxRange(under)]] : nil;
+
+		if (frag != nil && rw_ca_variants[frag] == nil) {
+			/* A guessed variant is what makes CoreAnimation's link refuse the pipeline and
+			 * abort the window server (HakiOS measured it: "reads varying slot 33, which the
+			 * vertex stage does not write"), so only where the boot asks for the guess. */
+			frag = rw_ca_nearest_wanted ? rw_ca_nearest(frag) : nil;
+		}
+		chosen = frag == nil ? nil : (vertex ? rw_ca_frag_vert[frag] : frag);
+		variant = chosen != nil ? rw_ca_variants[chosen] : nil;
+	}
+	if (said++ < 20 || (said & (said - 1)) == 0) {
+		rw_print("metal2vulkan: CoreAnimation's %s (label %s, pipeline %s): %s%s\n", name,
+		    label != NULL ? label : "none", pipeline != NULL ? pipeline : "none",
+		    variant != nil ? "the variant " : "no variant",
+		    variant != nil ? [chosen UTF8String] : "");
+	}
+	if (variant == nil) {
+		return NULL;
+	}
+	*length = [variant length];
+	return [variant bytes];         /* (the dictionary keeps it for good) */
+}
+#endif
+
 @implementation RedwoodMetalDevice
 
 + (void)load
@@ -1136,6 +1717,30 @@ struct gem_close { uint32_t handle, pad; };
 
 - (instancetype)initWithAcceleratorPort:(io_service_t)port
 {
+	/* A breadcrumb before any branch: Metal instantiates this class only if it loaded the plug-in
+	 * bundle, so whether this line appears in a process's log says whether the bundle was loaded there. */
+	rw_print("metal: initWithAcceleratorPort entered (port %#x)\n", port);
+#ifdef REDWOOD_M2V
+	/* metal_m2v=1: the device is UniXNU's Metal on Vulkan instead of this driver's own. Returning another
+	 * object from -init is what a class cluster does; this class only has to let go of the one +alloc gave. */
+	{
+		id device = rw_m2v_device();
+
+		if (device != nil) {
+			Class nb = object_getClass(device);
+			Method ours = class_getInstanceMethod([self class], @selector(targetDeviceInfo));
+
+			if (ours != NULL) {
+				class_replaceMethod(nb, @selector(targetDeviceInfo),
+				    method_getImplementation(ours), method_getTypeEncoding(ours));
+			}
+			rw_print("metal2vulkan: the device is %s (class %s)\n",
+			    [[device name] UTF8String], object_getClassName(device));
+			/* (self is only +alloc'd: its -dealloc would touch ivars no -init has set, so it is left alone) */
+			return device;
+		}
+	}
+#endif
 	ensure_spi([self class]);
 
 	self = [super init];

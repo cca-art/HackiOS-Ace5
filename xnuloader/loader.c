@@ -753,7 +753,49 @@ __asm__ (
         "  ret\n"
         );
 
-__attribute__((noreturn)) static void
+__attribute__((noreturn)) /*
+ * Wi-Fi's PCIe, brought up by the UEFI driver GiuliaInitrdDxe: it installs a protocol
+ * whose Prepare() votes the RPMh rails, turns the PCIe clocks and PHY on and leaves the
+ * link for XNU to train (its "XNU link" mode). Nothing in our kernel can do that yet:
+ * this port has no RPMh or PCIe clock driver. Called once, before the handoff.
+ *
+ * The report is the driver's struct gw_report (WifiPcieReport.h), 168 bytes; it refuses
+ * any other size.
+ */
+static const efi_guid giulia_wifi_prepare_guid = {
+	0xF5B737F6, 0x3B39, 0x438D, { 0x84, 0xC0, 0x17, 0xCB, 0x11, 0x07, 0x00, 0x01 }
+};
+
+typedef struct {
+	uint64_t version;
+	efi_status (EFIAPI *prepare)(void *report, uintptr_t size);
+} giulia_wifi_prepare;
+
+#define GIULIA_WIFI_REPORT_BYTES 168
+
+static void
+wifi_pcie_prepare(void)
+{
+	giulia_wifi_prepare *p = NULL;
+	static uint8_t report[GIULIA_WIFI_REPORT_BYTES];
+	efi_status st;
+	uint32_t *word = (uint32_t *) report;
+
+	if (EFI_ERROR(BS->locate_protocol(&giulia_wifi_prepare_guid, NULL, (void **)&p)) || p == NULL) {
+		print("wifi: no prepare protocol in this UEFI (PCIe is left as the firmware left it)\n");
+		return;
+	}
+	print("wifi: prepare protocol v%u found\n", p->version);
+	for (unsigned i = 0; i < sizeof(report); i++) {
+		report[i] = 0;
+	}
+	st = p->prepare(report, sizeof(report));
+	/* version, stage, detail, error are the first four words */
+	print("wifi: prepare %r; version %u stage %u error %u detail %#x\n", st,
+	    (uint64_t)word[0], (uint64_t)word[1], (uint64_t)word[3], (uint64_t)word[2]);
+}
+
+static void
 jump_to_kernel(uint64_t entry, uint64_t boot_args_pa)
 {
 	__asm__ volatile (
@@ -3318,6 +3360,16 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	/* From here on the kernel feeds the watchdog (boot-arg hv_wdt_pet, see loader_return.c in XNU). */
 	wdt_set_ms(60000);
 
+	/*
+	 * Wi-Fi's PCIe preparation is NOT called here: on this phone GiuliaInitrdDxe's
+	 * Prepare() votes RPMh resources and the device resets, so a default call took
+	 * every boot down before the kernel. It stays available (wifi_pcie_prepare) for
+	 * the day the resource tables are right; opt in by defining WIFI_PREP_AT_BOOT.
+	 */
+#ifdef WIFI_PREP_AT_BOOT
+	wifi_pcie_prepare();
+#endif
+
 	/* --- hand off (UEFI is left resident, see loader_save_ctx) ------------ */
 	if (loader_save_ctx() == 0) {
 		/*
@@ -3469,6 +3521,83 @@ static usb_device_protocol *USB;
 static uint32_t s39_rd(uintptr_t a) { return *(volatile uint32_t *)a; }
 static void s39_wr(uintptr_t a, uint32_t v) { *(volatile uint32_t *)a = v; __asm__ volatile("dsb sy" ::: "memory"); }
 static void s39_delay(unsigned us) { BS->stall(us); }
+
+/*
+ * The Wi-Fi preparation the reference UEFI driver performs before the kernel starts, reduced to the
+ * parts that are plain MMIO (UniXNU-OnePlus-Ace5, WifiPcie.c and sm8650-wifi-pdc-routing.json):
+ *
+ *   - GPIO 18 and 19 have their interrupt configuration bit 7 set, forwarding the two CNSS wake
+ *     pins to the PDC. Without it the WCN7850 never wakes and PCIe stays in Detect.Quiet.
+ *   - PERST# (0xf15e000 config, 0xf15e004 output bit 1) is left asserted, as the vendor does.
+ *
+ * Addresses are the ones the reference records for this board.
+ */
+static void
+giulia_wifi_prep(void)
+{
+	volatile uint32_t *wake18 = (volatile uint32_t *)(uintptr_t)0x0f112008UL;
+	volatile uint32_t *wake19 = (volatile uint32_t *)(uintptr_t)0x0f113008UL;
+	volatile uint32_t *perst_cfg = (volatile uint32_t *)(uintptr_t)0x0f15e000UL;
+	volatile uint32_t *perst_out = (volatile uint32_t *)(uintptr_t)0x0f15e004UL;
+	uint32_t a = *wake18, b = *wake19;
+
+	*wake18 = a | (1u << 7);
+	*wake19 = b | (1u << 7);
+	__asm__ volatile ("dsb sy" ::: "memory");
+	print("wifi: pdc wake 18 %x -> %x, 19 %x -> %x\n", (uint64_t)a, (uint64_t)*wake18,
+	    (uint64_t)b, (uint64_t)*wake19);
+
+	/*
+	 * Copied from the reference UEFI driver (WifiPciePolicy.h, gw_bringup):
+	 *   WLAN EN  page 0x0 (0xf110000): config (old & ~0x3ff) | 0x3c3, output bit 1 low then high
+	 *   PERST#   page 0x1000 (0xf15e000): config (old & ~0x3ff) | 0x201, output bit 1 low
+	 *   CLKREQ   page 0x2000 (0xf15f000): config (old & ~0x3ff) | 0x7
+	 *   WAKE     page 0x3000 (0xf160000): config (old & ~0x3ff) | 0x3
+	 * The output bit is bit 1 of the register at page + 4 (gw_gpio masks with 2).
+	 */
+	{
+		volatile uint32_t *wlan = (volatile uint32_t *)(uintptr_t)0x0f110000UL;
+		volatile uint32_t *perst = (volatile uint32_t *)(uintptr_t)0x0f15e000UL;
+		volatile uint32_t *clkreq = (volatile uint32_t *)(uintptr_t)0x0f15f000UL;
+		volatile uint32_t *wake = (volatile uint32_t *)(uintptr_t)0x0f160000UL;
+
+		perst[1] &= ~2u;                              /* PERST# held low first */
+		perst[0] = (perst[0] & ~0x3ffu) | 0x201u;
+		clkreq[0] = (clkreq[0] & ~0x3ffu) | 0x7u;
+		wake[0] = (wake[0] & ~0x3ffu) | 0x3u;
+		wlan[1] &= ~2u;
+		wlan[0] = (wlan[0] & ~0x3ffu) | 0x3c3u;      /* 16 mA GPIO output */
+		wlan[1] |= 2u;
+		__asm__ volatile ("dsb sy" ::: "memory");
+		BS->stall(10000);                             /* the module's power-up delay */
+		print("wifi2: exact wlan cfg %x out %x; perst cfg %x out %x; clkreq %x wake %x\n",
+		    (uint64_t)wlan[0], (uint64_t)wlan[1], (uint64_t)perst[0], (uint64_t)perst[1],
+		    (uint64_t)clkreq[0], (uint64_t)wake[0]);
+	}
+
+	print("wifi: perst cfg %x out %x (asserted)\n", (uint64_t)*perst_cfg, (uint64_t)*perst_out);
+}
+
+
+/*
+ * Read only: the PCIe pins' registers (perst 94, clkreq 95, wake 96, wlan enable 80). From the iOS
+ * kernel even a read of these takes the phone down, while the battery driver reads gpio 0 every few
+ * seconds without trouble; here, in UEFI, the same read says whether the pin controller is reachable
+ * at all from outside XNU.
+ */
+static void
+giulia_tlmm_info(void)
+{
+	static const unsigned pins[] = { 0, 80, 94, 95, 96 };
+
+	for (unsigned i = 0; i < sizeof(pins) / sizeof(pins[0]); i++) {
+		volatile uint32_t *base = (volatile uint32_t *)(uintptr_t)(0x0F000000ULL + pins[i] * 0x1000ULL);
+
+		print("tlmm: gpio %u: cfg %x in %x out %x\n", (uint64_t)pins[i], (uint64_t)base[0],
+		    (uint64_t)base[1], (uint64_t)base[2]);
+	}
+}
+
 #include "../xnu/files/bsd/dev/giulia_s3910_hw.h"
 static struct s39_hw touch_hw = { .gpio=S39_TLMM_PA, .rsc=S39_RSC_PA, .db=S39_DB_PA };
 static void giulia_touch_probe(int activate) {
@@ -3871,6 +4000,54 @@ fb_command(char *cmd)
             if (busy) { fb_reply("FAIL", "kernel is running"); return; }
             giulia_touch_watch(); compose_logs(NULL, 0);
             fb_reply("OKAY", "touch watch complete; fetch get_staged");
+        } else if (starts_with(cmd, "oem batpage")) {
+            /* the whole page the kernel was told to share (battery_shared_pa): staged as-is, with
+             * no address arithmetic, so the findings the PCIe code leaves at +0xf00 can be read
+             * back even though the loader cannot reach ordinary DRAM */
+            static uint8_t page_copy[0x1000];
+
+            for (unsigned i = 0; i < sizeof(page_copy); i += 8) {
+                *(volatile uint64_t *)(uintptr_t)(page_copy + i) =
+                    *(volatile uint64_t *)(uintptr_t)((uintptr_t)&charger_shared + i);
+            }
+            staged_data = (const char *)(uintptr_t)page_copy;
+            staged_len = sizeof(page_copy);
+            print("batpage: page at %x staged\n", (uint64_t)(uintptr_t)&charger_shared);
+            fb_reply("OKAY", "page staged; fetch get_staged");
+        } else if (starts_with(cmd, "oem memread")) {
+            /* read-only: LENGTH bytes of physical memory at ADDRESS, staged for get_staged; used to
+             * lift the shared page the kernel leaves its findings in (and panic logs) */
+            static uint8_t memread_buf[0x10000];
+            const char *at = cmd + 11;
+            uint64_t address, want;
+
+            while (*at == ' ') at++;
+            address = parse_number(at, 16);
+            while (*at && *at != ' ') at++;
+            while (*at == ' ') at++;
+            want = parse_number(at, 16);
+            if (want == 0 || want > sizeof(memread_buf)) {
+                want = sizeof(memread_buf);
+            }
+            want &= ~15ull;
+            for (uint64_t off = 0; off < want; off += 8) {
+                *(volatile uint64_t *)(uintptr_t)(memread_buf + off) =
+                    *(volatile uint64_t *)(uintptr_t)(address + off);
+            }
+            staged_data = (const char *)(uintptr_t)memread_buf;
+            staged_len = want;
+            print("memread: %x bytes at %x staged\n", want, address);
+            fb_reply("OKAY", "memory staged; fetch get_staged");
+        } else if (starts_with(cmd, "oem wifiprep")) {
+            if (busy) { fb_reply("FAIL", "kernel is running"); return; }
+            giulia_wifi_prep();
+            compose_logs(NULL, 0);
+            fb_reply("OKAY", "wifi prepared; fetch get_staged");
+        } else if (starts_with(cmd, "oem tlmminfo")) {
+            if (busy) { fb_reply("FAIL", "kernel is running"); return; }
+            giulia_tlmm_info();
+            compose_logs(NULL, 0);
+            fb_reply("OKAY", "tlmm read; fetch get_staged");
         } else if (starts_with(cmd, "oem touchstate") || starts_with(cmd, "oem touchprobe")) {
             if (busy) { fb_reply("FAIL", "kernel is running"); return; }
             giulia_touch_probe(starts_with(cmd, "oem touchprobe"));
@@ -3993,6 +4170,7 @@ usb_command_loop(void)
 #define FW_CFG_FILE_DIR 0x19
 #define FW_CFG_DMA_SELECT 0x08
 #define FW_CFG_DMA_WRITE  0x10
+#define FW_CFG_DMA_ERROR  0x01
 
 static uint32_t
 be32(uint32_t v)
@@ -4050,7 +4228,9 @@ ramfb_phone_screen(void)
 	dma.length = be32(sizeof(cfg));
 	dma.address = __builtin_bswap64((uint64_t)(uintptr_t)&cfg);
 	*(volatile uint64_t *)(FW_CFG_BASE + 16) = __builtin_bswap64((uint64_t)(uintptr_t)&dma);
-	if (dma.control != 0) {
+	/* QEMU 8.2 leaves the control word with SELECT|WRITE set after a successful
+	 * transfer instead of clearing it, so only the error bit decides. */
+	if (be32(dma.control) & FW_CFG_DMA_ERROR) {
 		print("ramfb: control %x after the request\n", (uint64_t)be32(dma.control));
 		return;
 	}

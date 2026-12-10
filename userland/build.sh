@@ -81,8 +81,24 @@ source ../xnu-env.sh
 CC="xnu-clang -arch arm64 -Os -static -nostdlib -ffreestanding -fno-stack-protector -fno-builtin -Wall -Wextra"
 LD="-Wl,-e,_start -Wl,-pagezero_size,0x100000000"
 DYN="xnu-clang -arch arm64 -isysroot ${THEOS:-$HOME/theos}/sdks/iPhoneOS16.5.sdk -O1"
-IOS=../ios165
-CACHE=$IOS/20F66__iPhone10,3_6
+# M2V=1: UniXNU's Metal on Vulkan (AdrenoMetal's frontend over metal2vulkan over Turnip) linked into the
+# Metal plug-in; the boot argument metal_m2v=1 then makes it the device. tools/mk-turnip.sh and
+# tools/mk-m2v.sh make what is linked: Turnip at /redwood/lib/libvulkan_freedreno.dylib (in the image),
+# and these two objects (not in the tree: they are built, not shipped).
+M2V_OBJ=""
+if [ -n "${M2V:-}" ]; then
+	M2V_TREE=../xnu-deps/build/m2v/out
+	if [ -f "$M2V_TREE/frontend.o" ] && [ -f "$M2V_TREE/libadreno_metal_bridge.a" ]; then
+		M2V_OBJ="-DREDWOOD_M2V=1 $M2V_TREE/frontend.o $M2V_TREE/libadreno_metal_bridge.a -framework IOSurface -framework CoreFoundation -lc++"
+	else
+		echo "M2V=1 but tools/mk-m2v.sh's output is missing in $M2V_TREE" >&2
+		exit 1
+	fi
+fi
+# IOS / IOS_CACHE may be overridden to build against another device's extraction
+# (e.g. IOS=../ios165-14pro IOS_CACHE=20F66__iPhone15,2_6 for the iPhone 14 Pro identity).
+IOS=${IOS:-../ios165}
+CACHE=$IOS/${IOS_CACHE:-20F66__iPhone10,3_6}
 # ios165/rootfs and ios165/cryptex must be this copy's own directories of hard links, the way
 # tools/new-workspace.sh makes them. A symlink to another copy's tree makes sysroot a symlink too, because
 # cp -a does not follow one, and then every rm -rf and mv below edits the shared extraction in place. That
@@ -239,7 +255,7 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 		# not Metal, and the two meet in one method -- docs/metal.md 10.46.)
 		$DYN -dynamiclib -install_name /redwood/lib/libredwoodmetal.dylib \
 			-framework Foundation -framework IOKit -framework Metal -lobjc \
-			-o obj/libredwoodmetal.dylib src/redwoodmetal.m src/redwooddrawable.m
+			-o obj/libredwoodmetal.dylib src/redwoodmetal.m src/redwooddrawable.m $M2V_OBJ
 		# and the program that walks Metal's own steps 4 and 5 against it
 		$DYN -framework Foundation -framework IOKit -framework Metal -lobjc \
 			-o obj/metal_drv_test src/metal_drv_test.m
@@ -332,7 +348,7 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 		# executable: dyld uniques images by install_name, so a process that already has
 		# /redwood/lib/libredwoodmetal.dylib would bind the bundle to it and fail that test.
 		$DYN -bundle -framework Foundation -framework IOKit -framework Metal -lobjc \
-			-o obj/RedwoodMetal src/redwoodmetal.m src/redwooddrawable.m
+			-o obj/RedwoodMetal src/redwoodmetal.m src/redwooddrawable.m $M2V_OBJ
 		if [ -n "$GL" ]; then
 			# the OpenGL ES library, and the table of functions that hands CoreAnimation's calls to it
 			# (Mesa says beside the library what it was built from: one from other patches is built again)
