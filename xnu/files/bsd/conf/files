@@ -134,7 +134,8 @@ bsd/dev/redwood_mic.c		standard
 bsd/dev/redwood_wifi.c		standard
 bsd/dev/waffle_wlan.c		standard
 bsd/dev/waffle_firmware.c	standard
-bsd/dev/waffle_stubs.c		standard
+bsd/dev/macan_lx.c		standard
+bsd/dev/macan_wifi.c		standard
 bsd/dev/redwood_adsp.c		standard
 bsd/dev/redwood_image.c		standard
 bsd/dev/redwood_virtio_blk.c	standard

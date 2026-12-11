@@ -83,6 +83,9 @@ jobs:
       - name: 拉 XNU 并打补丁
         run: xnu/apply.sh
 
+      - name: Build the ath12k object (WCN7850)
+        run: tools/mk-ath12k.sh compile
+
       - name: 编译依赖库（stage 2）
         if: steps.cache-deps.outputs.cache-hit != 'true'
         run: |
