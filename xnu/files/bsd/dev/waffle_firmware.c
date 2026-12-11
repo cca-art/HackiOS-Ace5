@@ -79,3 +79,11 @@ macan_image_file(const char *directory, const char *name, uint64_t *size)
 	}
 	return data;
 }
+
+/* macan_lx.c asks the platform layer whether a feature is wanted; nothing is. */
+int
+redwood_wifi_option(const char *name)
+{
+	(void)name;
+	return 0;
+}
