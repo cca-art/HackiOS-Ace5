@@ -79,16 +79,3 @@ macan_image_file(const char *directory, const char *name, uint64_t *size)
 	}
 	return data;
 }
-
-/* The driver's log buffer lives in the OnePlus 12 tree's macan_lx.c; here the
- * kernel log already carries the same lines, so these are no-ops. */
-void
-redwood_lx_keep(const char *text)
-{
-	(void)text;
-}
-
-void
-redwood_lx_replay(void)
-{
-}
