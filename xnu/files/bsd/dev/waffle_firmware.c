@@ -55,7 +55,15 @@ const uint8_t *
 macan_image_file(const char *directory, const char *name, uint64_t *size)
 {
 	char path[MAXPATHLEN];
+	const uint8_t *data = NULL;
 
 	snprintf(path, sizeof(path), "/%s/%s", directory, name);
-	return read_root_file(path, size);
+	/* The bring-up starts from bsd_init, before the ramdisk is mounted. */
+	for (int attempt = 0; attempt < 100; attempt++) {
+		if (rootvnode != NULLVP && (data = read_root_file(path, size)) != NULL) {
+			break;
+		}
+		IOSleep(200);
+	}
+	return data;
 }
