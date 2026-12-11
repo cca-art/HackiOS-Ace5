@@ -52,6 +52,10 @@ read_root_file(const char *path, uint64_t *size)
 	if (size != NULL) {
 		*size = attributes.va_data_size;
 	}
+	if (data == NULL) {
+		printf("waffle: %s: not found after the wait (root %s)\n", path,
+		    rootvnode != NULLVP ? "mounted" : "absent");
+	}
 	return data;
 }
 
@@ -63,11 +67,15 @@ macan_image_file(const char *directory, const char *name, uint64_t *size)
 
 	snprintf(path, sizeof(path), "/%s/%s", directory, name);
 	/* The bring-up starts from bsd_init, before the ramdisk is mounted. */
-	for (int attempt = 0; attempt < 100; attempt++) {
+	for (int attempt = 0; attempt < 600; attempt++) {
 		if (rootvnode != NULLVP && (data = read_root_file(path, size)) != NULL) {
 			break;
 		}
 		IOSleep(200);
+	}
+	if (data == NULL) {
+		printf("waffle: %s: not found after the wait (root %s)\n", path,
+		    rootvnode != NULLVP ? "mounted" : "absent");
 	}
 	return data;
 }
