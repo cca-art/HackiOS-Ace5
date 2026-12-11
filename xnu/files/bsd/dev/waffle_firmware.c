@@ -3,6 +3,8 @@
  * the same files sit in /fw of the mounted root, so read them from there.
  */
 #include <sys/param.h>
+#include <kern/thread.h>
+#include <kern/clock.h>
 #include <sys/vnode.h>
 #include <sys/vnode_internal.h>
 #include <sys/namei.h>
