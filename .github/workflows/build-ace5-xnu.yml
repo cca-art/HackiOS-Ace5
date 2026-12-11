@@ -35,7 +35,7 @@ jobs:
           path: |
             xnu-deps
             !xnu-deps/*.log
-          key: xnudeps-${{ runner.arch }}-v1
+          key: xnudeps-${{ runner.arch }}-v2-${{ hashFiles('tools/mk-ath12k.sh', 'wifi/lx/patches/*', 'wifi/lx12/patches/*', 'wifi/lx12/src/*', 'wifi/lx/src/*') }}
 
       - name: 腾空间
         run: |
