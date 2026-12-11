@@ -116,6 +116,13 @@
 #include <vm/memory_types.h>
 #include <vm/vm_kern.h>
 
+/* Provided by macan_lx.c: the ath12k glue, kept apart from the native redwood_lx.*. */
+extern int macan_lx_start(void);
+extern int macan_lx_stop(void);
+extern int macan_lx_prepare(void);
+extern void macan_lx_keep(const char *);
+extern void macan_lx_replay(void);
+
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
 extern kern_return_t thread_terminate(thread_t thread);
@@ -129,10 +136,10 @@ static uint32_t last_step, pause_ms = 2200, keep, volt, our_tcs = 2, link_wanted
 static bool leaving, radio_powered;
 static uint64_t powered_at;     /* mach_absolute_time() when wlan-en went high */
 
-extern void redwood_lx_keep(const char *text);     /* hakios.lx.c: the driver's lines, kept for the way out */
-extern void redwood_lx_replay(void);
+extern void macan_lx_keep(const char *text);     /* hakios.lx.c: the driver's lines, kept for the way out */
+extern void macan_lx_replay(void);
 static int say(const char *format, ...) __printflike(1, 2);
-static bool keep_lines;                 /* from the driver's start on, our lines are kept with its own (redwood_lx_keep()) */
+static bool keep_lines;                 /* from the driver's start on, our lines are kept with its own (macan_lx_keep()) */
 
 /* every line to the loader's log as well (and to the console when that may be written) */
 static int
@@ -146,8 +153,8 @@ say(const char *format, ...)
 	length = vsnprintf(line, sizeof(line), format, list);
 	va_end(list);
 	if (keep_lines && !leaving && ml_get_interrupts_enabled() && strncmp(line, "  sent on channel", 17) != 0) {
-		redwood_lx_keep("wlan: ");
-		redwood_lx_keep(line);
+		macan_lx_keep("wlan: ");
+		macan_lx_keep(line);
 	}
 	loader_log_putc('w'); loader_log_putc('l'); loader_log_putc('a'); loader_log_putc('n'); loader_log_putc(':');
 	loader_log_putc(' ');
@@ -990,7 +997,7 @@ mhi_ee(uint32_t ee)
  * The radio's address, for the driver and for en0: wifi_mac=A if given, else one made of the chip's
  * serial (BHI), the same every run (the firmware's own, 00:03:7f:12:xx:xx, is another every
  * start), locally administered so that it is nobody's. With wifi_station=1 en0 is made on it now,
- * before the system starts, as redwood_lx_net_early() does with wifi=1: configd then has its own
+ * before the system starts, as macan_lx_net_early() does with wifi=1: configd then has its own
  * network service for the radio (made of RedwoodWLAN) and runs DHCP itself, which is what makes
  * wifid show the network joined. An en0 that turns up once the driver is up, seconds after
  * configd began, gets none: the address then came only from net_test's "dhcp en0", and Settings
@@ -3109,7 +3116,7 @@ driver_start(void)
 	}
 	announce("step 13: the driver, ath12k: its exchange with WLFW, the copy engines, HTC and WMI");
 	driver_on = keep_lines = true;
-	error = redwood_lx_start();
+	error = macan_lx_start();
 	if (error != 0) {
 		radio_crashed("after the driver");
 	}
@@ -3312,7 +3319,7 @@ void
 shennong_wlan_quiesce(void)
 {
 	if (keep_lines) {
-		redwood_lx_replay();
+		macan_lx_replay();
 	}
 	if (radio_powered) {
 		leaving = true;

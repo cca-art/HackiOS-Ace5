@@ -191,9 +191,9 @@ lx_os_map_registers(unsigned long long physical, unsigned long size)
 /* ---- saying things ----------------------------------------------------------------------------------- */
 
 /*
- * What the driver said (and what the phone's side adds, redwood_lx_keep()), kept as well, the last
+ * What the driver said (and what the phone's side adds, macan_lx_keep()), kept as well, the last
  * 96 KB: the kernel's message buffer is overrun by others long before a run ends. On the way back
- * to the loader redwood_lx_replay() puts it into the loader's log, which is what reaches the host.
+ * to the loader macan_lx_replay() puts it into the loader's log, which is what reaches the host.
  */
 extern void loader_log_putc(char c);
 static LCK_MTX_DECLARE(lx_kept_lock, &lx_lock_group);
@@ -202,7 +202,7 @@ static size_t lx_kept_at;
 static bool lx_kept_wrapped, lx_kept_any;
 
 void
-redwood_lx_keep(const char *text)
+macan_lx_keep(const char *text)
 {
 	lck_mtx_lock(&lx_kept_lock);
 	lx_kept_any = true;
@@ -215,11 +215,11 @@ redwood_lx_keep(const char *text)
 	}
 	lck_mtx_unlock(&lx_kept_lock);
 }
-#define lx_keep redwood_lx_keep
+#define lx_keep macan_lx_keep
 
 /* (on the way out: nothing else runs, no lock is taken) */
 void
-redwood_lx_replay(void)
+macan_lx_replay(void)
 {
 	size_t n = lx_kept_wrapped ? sizeof(lx_kept) : lx_kept_at, at = lx_kept_wrapped ? lx_kept_at : 0;
 
@@ -495,7 +495,7 @@ lx_os_net_attach(const unsigned char *address)
  * turns up twelve seconds later is one it has already failed to open.
  */
 void
-redwood_lx_net_early(void)
+macan_lx_net_early(void)
 {
 	uint8_t address[6];
 
@@ -761,19 +761,19 @@ lx_transmit(__unused const unsigned char *frame, __unused unsigned long length)
 }
 
 int
-redwood_lx_start(void)
+macan_lx_start(void)
 {
 	return lx_start();
 }
 
 void
-redwood_lx_stop(void)
+macan_lx_stop(void)
 {
 	lx_stop();
 }
 
 int
-redwood_lx_prepare(void)
+macan_lx_prepare(void)
 {
 	return lx_prepare();
 }
