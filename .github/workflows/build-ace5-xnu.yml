@@ -84,7 +84,7 @@ jobs:
         run: xnu/apply.sh
 
       - name: Build the ath12k object (WCN7850)
-        run: tools/mk-ath12k.sh compile
+        run: tools/mk-ath12k.sh
 
       - name: 编译依赖库（stage 2）
         if: steps.cache-deps.outputs.cache-hit != 'true'
