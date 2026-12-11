@@ -146,7 +146,6 @@ bsd/dev/redwood_apfs_check.c	optional apfs
 bsd/dev/redwood_sound.c		standard
 bsd/dev/redwood_qmi.c		standard
 bsd/dev/redwood_wlfw.c		standard
-bsd/dev/redwood_lx.c		standard
 bsd/dev/redwood_sta.c		standard
 bsd/dev/dev_perfmon.c optional config_perfmon
 
