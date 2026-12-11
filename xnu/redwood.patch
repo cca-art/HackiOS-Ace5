@@ -382,10 +382,12 @@ index 4df41ba1f61b..16cf4fd8d8f1 100644
  
  #if DEBUG_BSDINIT
  #define bsd_init_kprintf(x, ...) kprintf("bsd_init: " x, ## __VA_ARGS__)
-@@ -976,6 +983,14 @@ bsd_init(void)
+@@ -976,6 +983,16 @@ bsd_init(void)
  
  		bsd_init_kprintf("calling devfs_kernel_mount\n");
  		devfs_kernel_mount(mounthere);
++		extern void shennong_wlan_init(void);
++		shennong_wlan_init();            /* Wi-Fi: the WCN7850 bring-up (wlan=N) */
 +		redwood_input_init();           /* /dev/redwood-touch */
 +		redwood_audio_init();           /* /dev/redwood-audio */
 +		redwood_virtio_blk_init();      /* /dev/rvblk0, a disk image of the host (QEMU) */
