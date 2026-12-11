@@ -121,7 +121,7 @@ DFLAGS="-Isrc/ath12k -Isrc -I$W12/include -DLX_COHERENT_APART=0x100000 -DLX_POOL
 	-DKBUILD_MODNAME=\"ath12k\""
 # two headers are the kernel's: what it offers this object (wifi/lx/include/lx_os.h), and its QMI
 # helpers (wifi/lx/include/linux/soc/qcom/qmi.h)
-source "$ROOT/tools/xnu-env.sh"
+source "$ROOT/xnu-env.sh"
 for h in lx qmi; do
 	[ -f "$XNU_SRC/bsd/sys/macan_$h.h" ] || { echo "mk-ath12k.sh: the kernel tree has no bsd/sys/macan_$h.h" >&2; exit 1; }
 done
