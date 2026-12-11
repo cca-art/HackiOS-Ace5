@@ -132,6 +132,9 @@ bsd/dev/redwood_torch.c		standard
 bsd/dev/redwood_camera.c	standard
 bsd/dev/redwood_mic.c		standard
 bsd/dev/redwood_wifi.c		standard
+bsd/miscfs/packfs/packfs_vfsops.c	optional packfs
+bsd/miscfs/packfs/packfs_vnops.c	optional packfs
+bsd/miscfs/packfs/packfs_zstd.c	optional packfs
 bsd/dev/waffle_wlan.c		standard
 bsd/dev/waffle_firmware.c	standard
 bsd/dev/macan_lx.c		standard
