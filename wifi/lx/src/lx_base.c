@@ -974,6 +974,7 @@ lkpi_dma_map_phys(struct device *dev, vm_paddr_t address, size_t length, enum dm
 			printf("lx: memory of the heap is given to the radio and cannot be shown to it (%zu bytes)\n", length);
 			return (DMA_MAPPING_ERROR);
 		}
+		printf("lx: dma map %p %zu -> %#llx\n", (void *)(uintptr_t)address, length, io);
 		return ((dma_addr_t)io);
 	}
 	for (uint32_t i = 0; i < POOL_PIECES && !reached; i++) {

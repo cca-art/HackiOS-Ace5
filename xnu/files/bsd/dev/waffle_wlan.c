@@ -3103,6 +3103,7 @@ shennong_wlan_driver_file(const char *name, uint64_t *size)
 	} else if (strcmp(last, "m3.bin") == 0) {
 		ours = m3;
 	}
+	printf("wlan: file %s -> %s\n", last, ours == NULL ? "(none)" : ours);
 	return ours == NULL ? NULL : waffle_wlan_img_file("fw", ours, size, NULL);
 }
 
