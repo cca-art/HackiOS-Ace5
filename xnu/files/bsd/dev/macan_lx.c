@@ -58,10 +58,10 @@ static unsigned long lx_piece_size;
 
 /*
  * (air226) a piece for the radio, asked for at the kernel's start: the same request made once the
- * system has started (lx_os_radio_memory) finds no continuous run left.
+ * system has started (macan_lx_os_radio_memory) finds no continuous run left.
  */
 bool
-lx_os_radio_piece(unsigned long size)
+macan_lx_os_radio_piece(unsigned long size)
 {
 	vm_offset_t address = 0;
 
@@ -81,7 +81,7 @@ lx_os_radio_piece(unsigned long size)
 }
 
 void *
-lx_os_alloc(unsigned long size)
+macan_lx_os_alloc(unsigned long size)
 {
 	vm_offset_t address = 0;
 
@@ -102,7 +102,7 @@ lx_os_alloc(unsigned long size)
 }
 
 void
-lx_os_free(void *memory, unsigned long size)
+macan_lx_os_free(void *memory, unsigned long size)
 {
 	if (size >= (1UL << 20)) {
 		kmem_free(kernel_map, (vm_offset_t)memory, size);
@@ -112,7 +112,7 @@ lx_os_free(void *memory, unsigned long size)
 }
 
 unsigned long long
-lx_os_radio_reach(const void *memory, unsigned long size)
+macan_lx_os_radio_reach(const void *memory, unsigned long size)
 {
 	vm_offset_t start = (vm_offset_t)memory, first = start & ~(vm_offset_t)4095, end = start + size;
 	uint64_t physical = kvtophys(first);
@@ -144,7 +144,7 @@ lx_os_radio_reach(const void *memory, unsigned long size)
  * view is written out and never used again.
  */
 void *
-lx_os_radio_memory(unsigned long size, unsigned long long *address)
+macan_lx_os_radio_memory(unsigned long size, unsigned long long *address)
 {
 	vm_offset_t cached = 0, uncached;
 	uint64_t physical;
@@ -180,7 +180,7 @@ lx_os_radio_memory(unsigned long size, unsigned long long *address)
 }
 
 void *
-lx_os_map_registers(unsigned long long physical, unsigned long size)
+macan_lx_os_map_registers(unsigned long long physical, unsigned long size)
 {
 	unsigned long long page = trunc_page(physical);
 	vm_offset_t mapped = ml_io_map_unmappable(page, round_page(physical + size) - page, VM_WIMG_IO);
@@ -242,21 +242,21 @@ macan_lx_replay(void)
 }
 
 void
-lx_os_print(const char *text)
+macan_lx_os_print(const char *text)
 {
 	lx_keep(text);
 	say("%s", text);
 }
 
 void
-lx_os_tell(const char *text)
+macan_lx_os_tell(const char *text)
 {
 	lx_keep(text);
 	redwood_wifi_tell("%s", text);
 }
 
 void
-lx_os_panic(const char *text)
+macan_lx_os_panic(const char *text)
 {
 	panic("%s", text);
 }
@@ -264,7 +264,7 @@ lx_os_panic(const char *text)
 /* ---- time, threads, sleeping --------------------------------------------------------------------------- */
 
 unsigned long long
-lx_os_nanoseconds(void)
+macan_lx_os_nanoseconds(void)
 {
 	uint64_t nanoseconds;
 
@@ -273,7 +273,7 @@ lx_os_nanoseconds(void)
 }
 
 void *
-lx_os_thread_self(void)
+macan_lx_os_thread_self(void)
 {
 	return current_thread();
 }
@@ -294,7 +294,7 @@ lx_thread_runs(void *parameter, __unused wait_result_t result)
 }
 
 int
-lx_os_thread(const char *name, void (*function)(void *), void *argument)
+macan_lx_os_thread(const char *name, void (*function)(void *), void *argument)
 {
 	struct lx_thread *start = kalloc_type(struct lx_thread, Z_WAITOK | Z_ZERO);
 	thread_t thread;
@@ -314,19 +314,19 @@ lx_os_thread(const char *name, void (*function)(void *), void *argument)
 }
 
 void
-lx_os_lock(void)
+macan_lx_os_lock(void)
 {
 	lck_mtx_lock(&lx_lock);
 }
 
 void
-lx_os_unlock(void)
+macan_lx_os_unlock(void)
 {
 	lck_mtx_unlock(&lx_lock);
 }
 
 int
-lx_os_sleep(const void *address, unsigned long long nanoseconds)
+macan_lx_os_sleep(const void *address, unsigned long long nanoseconds)
 {
 	uint64_t deadline;
 
@@ -339,7 +339,7 @@ lx_os_sleep(const void *address, unsigned long long nanoseconds)
 }
 
 void
-lx_os_wakeup(const void *address)
+macan_lx_os_wakeup(const void *address)
 {
 	thread_wakeup((event_t)address);
 }
@@ -347,19 +347,19 @@ lx_os_wakeup(const void *address)
 /* ---- the rest of the machine ------------------------------------------------------------------------- */
 
 void
-lx_os_random(void *buffer, unsigned long size)
+macan_lx_os_random(void *buffer, unsigned long size)
 {
 	read_random(buffer, (u_int)size);
 }
 
 unsigned
-lx_os_option(const char *name)
+macan_lx_os_option(const char *name)
 {
 	return redwood_wifi_option(name);
 }
 
 int
-lx_os_firmware(const char *name, const void **data, unsigned long *size)
+macan_lx_os_firmware(const char *name, const void **data, unsigned long *size)
 {
 	uint64_t length = 0;
 	const uint8_t *file = shennong_wlan_here() ? shennong_wlan_driver_file(name, &length) : redwood_wifi_driver_file(name, &length);
@@ -373,19 +373,19 @@ lx_os_firmware(const char *name, const void **data, unsigned long *size)
 }
 
 int
-lx_os_rproc_boot(void)
+macan_lx_os_rproc_boot(void)
 {
 	return (shennong_wlan_here() ? shennong_wlan_link_up() : redwood_wifi_dsp_is_up()) ? 0 : ENXIO;
 }
 
 int
-lx_os_radio_address(unsigned char *address)
+macan_lx_os_radio_address(unsigned char *address)
 {
 	return shennong_wlan_here() ? shennong_wlan_radio_address(address) : redwood_wifi_radio_address(address);
 }
 
 int
-lx_os_network(unsigned char *name, unsigned *name_length, unsigned char *passphrase, unsigned *passphrase_length)
+macan_lx_os_network(unsigned char *name, unsigned *name_length, unsigned char *passphrase, unsigned *passphrase_length)
 {
 	return redwood_wifi_network(name, name_length, passphrase, passphrase_length);
 }
@@ -409,7 +409,7 @@ static LCK_MTX_DECLARE(lx_queue_lock, &lx_lock_group);
 static struct lx_frame *lx_queue;
 static uint32_t lx_queue_in, lx_queue_out;      /* frames put in and taken out, counted from the start */
 static uint64_t lx_queue_dropped;
-/* how sending goes, for lx_os_net_say(): time in the driver, the deepest the queue got, frames since the last word */
+/* how sending goes, for macan_lx_os_net_say(): time in the driver, the deepest the queue got, frames since the last word */
 static uint64_t lx_send_ns, lx_send_most_ns;
 static uint32_t lx_send_frames, lx_queue_deepest;
 
@@ -425,9 +425,9 @@ lx_queue_runs(__unused void *parameter, __unused wait_result_t result)
 		}
 		frame = &lx_queue[lx_queue_out % LX_QUEUE];     /* (stays ours until lx_queue_out moves) */
 		lck_mtx_unlock(&lx_queue_lock);
-		uint64_t began = lx_os_nanoseconds(), took;
+		uint64_t began = macan_lx_os_nanoseconds(), took;
 		lx_transmit(frame->bytes, frame->length);
-		took = lx_os_nanoseconds() - began;
+		took = macan_lx_os_nanoseconds() - began;
 		lck_mtx_lock(&lx_queue_lock);
 		lx_send_ns += took;
 		lx_send_most_ns = took > lx_send_most_ns ? took : lx_send_most_ns;
@@ -468,7 +468,7 @@ static struct redwood_net_link lx_link = {
 };
 
 void
-lx_os_net_attach(const unsigned char *address)
+macan_lx_os_net_attach(const unsigned char *address)
 {
 	thread_t thread;
 
@@ -500,12 +500,12 @@ macan_lx_net_early(void)
 	uint8_t address[6];
 
 	if (redwood_wifi_radio_address(address)) {
-		lx_os_net_attach(address);
+		macan_lx_os_net_attach(address);
 	}
 }
 
 void
-lx_os_net_link(int up)
+macan_lx_os_net_link(int up)
 {
 	char line[200];
 
@@ -526,7 +526,7 @@ lx_os_net_link(int up)
  * driver for the kernel's frames.
  */
 void
-lx_os_net_say(void)
+macan_lx_os_net_say(void)
 {
 	uint64_t ns, most;
 	uint32_t frames, deepest;
@@ -553,7 +553,7 @@ lx_os_net_say(void)
 }
 
 void
-lx_os_net_input(const unsigned char *frame, unsigned long length)
+macan_lx_os_net_input(const unsigned char *frame, unsigned long length)
 {
 	if (lx_link_attached && length <= REDWOOD_NET_FRAME_MAX) {
 		redwood_net_input(frame, length);
@@ -625,7 +625,7 @@ lx_irq_runs(__unused void *parameter, __unused wait_result_t result)
 }
 
 int
-lx_os_irq_msi(unsigned long long *address, unsigned *data)
+macan_lx_os_irq_msi(unsigned long long *address, unsigned *data)
 {
 	uint32_t first = 0;
 
@@ -637,7 +637,7 @@ lx_os_irq_msi(unsigned long long *address, unsigned *data)
 }
 
 int
-lx_os_irq_attach(unsigned vector, void (*function)(void *), void *argument)
+macan_lx_os_irq_attach(unsigned vector, void (*function)(void *), void *argument)
 {
 	kern_return_t kr;
 
@@ -669,7 +669,7 @@ lx_os_irq_attach(unsigned vector, void (*function)(void *), void *argument)
 }
 
 void
-lx_os_irq_enable(unsigned vector)
+macan_lx_os_irq_enable(unsigned vector)
 {
 	if (vector < LX_VECTORS && lx_vector[vector].attached) {
 		gic_v3_spi_unmask(lx_irq_first + vector);
@@ -677,7 +677,7 @@ lx_os_irq_enable(unsigned vector)
 }
 
 void
-lx_os_irq_disable(unsigned vector)
+macan_lx_os_irq_disable(unsigned vector)
 {
 	if (vector >= LX_VECTORS || !lx_vector[vector].attached) {
 		return;
@@ -694,7 +694,7 @@ lx_os_irq_disable(unsigned vector)
 }
 
 void
-lx_os_irq_detach_all(void)
+macan_lx_os_irq_detach_all(void)
 {
 	for (unsigned v = 0; v < LX_VECTORS; v++) {
 		if (lx_vector[v].attached) {
@@ -713,7 +713,7 @@ lx_os_irq_detach_all(void)
 }
 
 unsigned long long
-lx_os_irq_count(unsigned vector)
+macan_lx_os_irq_count(unsigned vector)
 {
 	return vector < LX_VECTORS && lx_irq_first != 0 ? gic_v3_spi_count(lx_irq_first + vector) : 0;
 }
@@ -721,13 +721,13 @@ lx_os_irq_count(unsigned vector)
 /* ---- the station (sys/macan_sta.h) --------------------------------------------------------------------- */
 
 void
-lx_os_station(const struct redwood_sta_ops *ops)
+macan_lx_os_station(const struct redwood_sta_ops *ops)
 {
 	redwood_sta_attach(ops);
 }
 
 void
-lx_os_station_lost(int error)
+macan_lx_os_station_lost(int error)
 {
 	redwood_sta_lost(error);
 }
