@@ -79,3 +79,26 @@ macan_image_file(const char *directory, const char *name, uint64_t *size)
 	}
 	return data;
 }
+
+/* The native redwood_wifi.c calls these; that path is not the one in use here. */
+int
+redwood_lx_prepare(void)
+{
+	return 0;
+}
+
+int
+redwood_lx_start(void)
+{
+	return 6;                       /* ENXIO: ath12k is the driver on this build */
+}
+
+void
+redwood_lx_stop(void)
+{
+}
+
+void
+redwood_lx_net_early(void)
+{
+}
