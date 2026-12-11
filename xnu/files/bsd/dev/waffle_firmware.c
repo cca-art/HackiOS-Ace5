@@ -14,6 +14,8 @@
 #include <mach/mach_types.h>
 #include <sys/macan_firmware.h>
 
+extern void IOSleep(unsigned int);
+
 static const uint8_t *
 read_root_file(const char *path, uint64_t *size)
 {
