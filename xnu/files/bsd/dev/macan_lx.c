@@ -777,3 +777,17 @@ macan_lx_prepare(void)
 {
 	return lx_prepare();
 }
+
+/* ath12k.o asks for these two names; the rest of the lx_os_* interface comes from
+ * redwood_lx.c, so only the two it does not have need forwarding. */
+unsigned long long
+lx_os_radio_reach(const void *memory, unsigned long size)
+{
+	return macan_lx_os_radio_reach(memory, size);
+}
+
+void
+lx_os_net_say(void)
+{
+	macan_lx_os_net_say();
+}
