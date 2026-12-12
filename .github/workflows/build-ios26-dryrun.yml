@@ -22,6 +22,12 @@ jobs:
           xcrun --sdk iphoneos --show-sdk-path
           sw_vers
 
+      - name: nproc 垫片（macOS 没有）
+        run: |
+          printf '#!/bin/sh\nsysctl -n hw.ncpu\n' | sudo tee /usr/local/bin/nproc >/dev/null
+          sudo chmod +x /usr/local/bin/nproc
+          nproc
+
       - name: GNU make（他们用 gmake）
         run: |
           brew install make || true
