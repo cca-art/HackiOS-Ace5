@@ -853,6 +853,8 @@ ufs_strategy(buf_t bp)
 	buf_biodone(bp);
 }
 
+static int ufs_ioctl_prints;
+
 static int
 ufs_ioctl(dev_t dev, u_long cmd, caddr_t data, __unused int fflag, __unused proc_t p)
 {
@@ -865,6 +867,10 @@ ufs_ioctl(dev_t dev, u_long cmd, caddr_t data, __unused int fflag, __unused proc
 	switch (cmd) {
 	case DKIOCGETBLOCKSIZE:
 		*(uint32_t *)data = ufs_bsize[part];
+		if (ufs_ioctl_prints++ < 6) {
+			printf("ufs: ioctl blocksize dev %x part %u -> %u\n", (unsigned)dev, part,
+			    ufs_bsize[part]);
+		}
 		return 0;
 	case DKIOCSETBLOCKSIZE:
 		/*
