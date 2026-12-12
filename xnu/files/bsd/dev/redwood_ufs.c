@@ -888,6 +888,8 @@ ufs_psize(dev_t dev)
  * Nothing of this driver is held while it does, for a fault in the reader's memory can come back
  * here as a read of the storage.
  */
+static int ufs_cread_prints;
+
 static int
 ufs_cread(dev_t dev, struct uio *uio, __unused int ioflag)
 {
@@ -902,6 +904,11 @@ ufs_cread(dev_t dev, struct uio *uio, __unused int ioflag)
 	size = ufs_part_bytes(part);
 	if (uio_offset(uio) < 0) {
 		return EINVAL;
+	}
+	if (ufs_cread_prints++ < 8) {
+		printf("ufs: read %s at %lld of %lld bytes (native %d, list in %d, write part %d)\n",
+		    ufs_page->part[part].name, (long long)uio_offset(uio), (long long)size,
+		    ufs_native_on, ufshc_list_in(), ufs_write_part);
 	}
 	bounce = kalloc_data(ufs_buffer_size, Z_WAITOK);
 	if (bounce == NULL) {
