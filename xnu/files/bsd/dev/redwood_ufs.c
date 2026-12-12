@@ -783,6 +783,8 @@ ufs_cclose(dev_t dev, int flags, int devtype, proc_t p)
 	return ufs_close(dev, flags, devtype, p);
 }
 
+static int ufs_strategy_prints;
+
 static void
 ufs_strategy(buf_t bp)
 {
@@ -825,6 +827,14 @@ ufs_strategy(buf_t bp)
 		len = size - offset;
 	}
 	error = ufs_read(part, offset, (uint8_t *)buf_dataptr(bp), len);
+	if (ufs_strategy_prints < 8) {
+		const uint8_t *d = (const uint8_t *)buf_dataptr(bp);
+
+		ufs_strategy_prints++;
+		printf("ufs: strategy %s: bsize %u blkno %llu len %llu -> %d, first bytes %02x %02x %02x %02x %02x %02x %02x %02x\n",
+		    ufs_page->part[part].name, ufs_bsize[part], (unsigned long long)buf_blkno(bp),
+		    (unsigned long long)len, error, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]);
+	}
 	buf_setresid(bp, (uint32_t)(buf_count(bp) - (error ? 0 : len)));
 	if (error) {
 		buf_seterror(bp, error);
