@@ -59,18 +59,16 @@
  	}
  
  	zfree(ZV_NAMEI, dev_path);
-@@ -898,6 +906,16 @@
+@@ -898,6 +906,14 @@
  
  	mountlist.tqh_first->mnt_flag |= MNT_ROOTFS;
  
 +	{
-+		struct vfsstatfs *sfs = kalloc_type(struct vfsstatfs, Z_WAITOK | Z_ZERO);
-+		if (sfs != NULL && vfs_statfs(mountlist.tqh_first, sfs, vfs_context_kernel()) == 0) {
++		struct mount *rmp = mountlist.tqh_first;
++
++		if (rmp != NULL) {
 +			printf("bsd_init: root is %s on dev %x (major %d minor %d)\n",
-+			    sfs->f_fstypename, (unsigned)rootdev, major(rootdev), minor(rootdev));
-+		}
-+		if (sfs != NULL) {
-+			kfree_type(struct vfsstatfs, sfs);
++			    rmp->mnt_vfsstat.f_fstypename, (unsigned)rootdev, major(rootdev), minor(rootdev));
 +		}
 +	}
  	bsd_init_kprintf("calling VFS_ROOT\n");
