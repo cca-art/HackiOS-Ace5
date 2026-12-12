@@ -1,0 +1,49 @@
+name: iOS26 kernel dry-run
+
+# 只做编译验证：把 K90 的 xnu-12377 树拉下来，按他们的步骤在 macOS 上编一次。
+# 不产出任何会刷进手机的东西，也不碰设备。
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Xcode 与 iPhoneOS SDK
+        run: |
+          sudo xcode-select -s /Applications/Xcode.app 2>/dev/null || true
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          sw_vers
+
+      - name: 拉取内核树
+        run: |
+          git clone --depth 1 -b k90-port https://github.com/iola1999/hackios-xnu-kernel upstream
+          ls upstream
+
+      - name: apply（上游源码 + 补丁）
+        run: cd upstream && ./xnu26/apply.sh
+
+      - name: 依赖 stage1
+        run: cd upstream && ./xnu26/deps-macos.sh --stage1
+
+      - name: 导出内核头
+        run: cd upstream && ./xnu26/build-macos.sh exporthdrs installhdrs
+
+      - name: 依赖 stage2
+        run: cd upstream && ./xnu26/deps-macos.sh --stage2
+
+      - name: 构建内核
+        run: cd upstream && ./xnu26/build-macos.sh
+
+      - name: 产物
+        if: always()
+        run: |
+          find upstream -name 'mach.development*' -o -name 'mach.*' 2>/dev/null | head -5 || true
+          ls -l upstream/xnu-src/*/BUILD/obj/*/mach.* 2>/dev/null || true
