@@ -38,6 +38,14 @@ jobs:
           git clone --depth 1 -b k90-port https://github.com/iola1999/hackios-xnu-kernel upstream
           ls upstream
 
+      - name: 放入 giulia 设备层
+        run: bash ios26/giulia/apply.sh upstream
+
+      - name: lld（loader 需要 lld-link）
+        run: |
+          brew install lld || true
+          echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
+
       - name: apply（上游源码 + 补丁）
         run: cd upstream && ./xnu26/apply.sh
 
@@ -52,6 +60,12 @@ jobs:
 
       - name: 构建内核
         run: cd upstream && ./xnu26/build-macos.sh
+
+      - name: 构建 giulia loader
+        run: |
+          cd upstream
+          EXTRA_CFLAGS=-DDIRECT_PHONE_PLAT ./xnuloader/build.sh
+          ls -l xnuloader/loader-phone.efi
 
       - name: 产物
         if: always()
