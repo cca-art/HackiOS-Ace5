@@ -881,9 +881,12 @@ ufs_ioctl(dev_t dev, u_long cmd, caddr_t data, __unused int fflag, __unused proc
 	case DKIOCGETPHYSICALBLOCKSIZE:
 		*(uint32_t *)data = native;
 		return 0;
-	case DKIOCGETBLOCKCOUNT:
-		*(uint64_t *)data = ufs_part_bytes(part) / ufs_bsize[part];
+	case DKIOCGETBLOCKCOUNT: {
+		uint32_t bs = ufs_bsize[part] != 0 ? ufs_bsize[part] : ufs_page->part[part].block_size;
+
+		*(uint64_t *)data = ufs_part_bytes(part) / bs;
 		return 0;
+	}
 	case DKIOCISWRITABLE:
 		*(uint32_t *)data = 0;  /* the block device, which is what a filesystem would ask */
 		return 0;
@@ -1809,6 +1812,13 @@ redwood_ufs_early(void)
 	if (ufs_cmajor < 0) {
 		printf("ufs: no device numbers to be had\n");
 		return;
+	}
+	/*
+	 * The block size of every partition, before anything asks: the root mount is earlier than
+	 * the devfs half of the init, and APFS refuses a device that answers 0 to DKIOCGETBLOCKSIZE.
+	 */
+	for (uint32_t i = 0; i < ufs_parts; i++) {
+		ufs_bsize[i] = ufs_page->part[i].block_size;
 	}
 mapped:
 	;
