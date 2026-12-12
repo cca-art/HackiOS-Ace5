@@ -742,6 +742,8 @@ ufs_write_restore(void)
 static int
 ufs_open(dev_t dev, int flags, __unused int devtype, __unused proc_t p)
 {
+	printf("ufs: open dev %x flags %x (major %d minor %d)\n", (unsigned)dev, flags,
+	    major(dev), minor(dev));
 	if (ufs_page == NULL || (uint32_t)minor(dev) >= ufs_parts ||
 	    (ufs_page->part[minor(dev)].flags & BLOCK_PART_UNIT)) {
 		return ENXIO;           /* the page is enough: the root is mounted before devfs exists */
@@ -785,10 +787,19 @@ ufs_cclose(dev_t dev, int flags, int devtype, proc_t p)
 
 static int ufs_strategy_prints;
 
+static int ufs_strategy_entries;
+
 static void
 ufs_strategy(buf_t bp)
 {
 	uint32_t part = (uint32_t)minor(buf_device(bp));
+
+	if (ufs_strategy_entries < 5) {
+		ufs_strategy_entries++;
+		printf("ufs: strategy called: dev %x part %u blkno %llu count %llu page %p\n",
+		    (unsigned)buf_device(bp), part, (unsigned long long)buf_blkno(bp),
+		    (unsigned long long)buf_count(bp), (void *)ufs_page);
+	}
 	uint64_t offset, len, size;
 	int error;
 
