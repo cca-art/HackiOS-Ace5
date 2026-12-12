@@ -22,6 +22,11 @@ jobs:
           xcrun --sdk iphoneos --show-sdk-path
           sw_vers
 
+      - name: GNU make（他们用 gmake）
+        run: |
+          brew install make || true
+          echo "$(brew --prefix make)/libexec/gnubin" >> "$GITHUB_PATH"
+
       - name: 拉取内核树
         run: |
           git clone --depth 1 -b k90-port https://github.com/iola1999/hackios-xnu-kernel upstream
