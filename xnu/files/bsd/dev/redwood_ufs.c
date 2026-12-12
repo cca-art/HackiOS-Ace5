@@ -1831,12 +1831,17 @@ redwood_ufs_init(void)
 			printf("ufs: the loader offers no partition to write into (ufs_write=1 on its command "
 			    "line too, and a loader that knows about writes)\n");
 		}
+		printf("ufs: page has %u parts, the loader offers part %u to write\n", ufs_parts, offered - 1);
 		for (uint32_t i = 0; offered != 0 && i < ufs_parts; i++) {
 			const char *why = NULL;
 
 			if (strncmp((const char *)ufs_page->part[i].name, "darwin", 7) != 0) {
 				continue;
 			}
+			printf("ufs: darwin at part %u: lba %llu, %llu blocks of %u, unit %u, flags %#x\n",
+			    i, (unsigned long long)ufs_page->part[i].start_lba,
+			    (unsigned long long)ufs_page->part[i].blocks, ufs_page->part[i].block_size,
+			    ufs_page->part[i].unit, ufs_page->part[i].flags);
 			if (i != offered - 1) {
 				why = "the loader offers another partition";
 			} else if (ufs_page->part[i].flags & BLOCK_PART_UNIT) {
