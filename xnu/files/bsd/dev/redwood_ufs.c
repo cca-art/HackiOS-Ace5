@@ -50,6 +50,7 @@
 #include <sys/proc.h>
 #include <sys/sysctl.h>
 #include <sys/uio.h>
+#include <sys/vnode.h>
 #include <sys/redwood_input.h>
 #include <libkern/crc.h>
 #include <vm/memory_types.h>
@@ -68,6 +69,9 @@ extern void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);   /* osfmk/arm
 #define BLOCK_PART_UNIT    1u                          /* a whole logical unit, not a partition */
 #define BLOCK_OP_READ      0u
 #define BLOCK_OP_WRITE     1u
+#define BLOCK_OP_WRITE_NOFLUSH 2u       /* with BLOCK_CAP_BARRIERS: a write, the flush left to BLOCK_OP_FLUSH */
+#define BLOCK_OP_FLUSH     3u
+#define BLOCK_CAP_BARRIERS 1u           /* in write_caps; a loader without them leaves it zero */
 
 /*
  * Where a write may go, and nowhere else: darwin, the port's own 20 GiB at the end of logical
@@ -76,8 +80,19 @@ extern void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);   /* osfmk/arm
  * bounds and the GUIDs of the partition besides (xnuloader/loader.c, BLOCK_WRITE_FIRST).
  */
 #define UFS_WRITE_FIRST    2042368ULL                  /* darwin's blocks of 4096 */
-#define UFS_DARWIN_FIRST   25374720ULL                 /* its first LBA on the unit, as the GPT has it */
-#define UFS_DARWIN_BLOCKS  5242875ULL
+/*
+ * Where darwin is: the phone's own, since every phone gets its darwin cut from the end of its own userdata
+ * (tools/userdata-carve.py), and redwood and shennong end in very different places. The kernel's command
+ * line says so (darwin_lba= and darwin_blocks=: common/flash/darwinid.py bootargs, from the phone's identity
+ * file phones/<serial>.darwin); without them, the phone the port was brought up on. The loader checks the
+ * same place and the partition's GUIDs from its own copy of that file besides.
+ */
+#define UFS_DARWIN_FIRST_DEFAULT   25374720ULL         /* its first LBA on the unit, as the GPT has it */
+#define UFS_DARWIN_BLOCKS_DEFAULT  5242875ULL
+#define UFS_DARWIN_BLOCKS_LEAST    3145728ULL          /* the var store's two slots end here (userland/src/var_store.c) */
+static uint64_t ufs_darwin_first = UFS_DARWIN_FIRST_DEFAULT, ufs_darwin_blocks = UFS_DARWIN_BLOCKS_DEFAULT;
+#define UFS_DARWIN_FIRST   ufs_darwin_first
+#define UFS_DARWIN_BLOCKS  ufs_darwin_blocks
 
 struct loader_block_part {
 	char name[36];
@@ -103,7 +118,7 @@ struct loader_block {
 	 * which is a read.
 	 */
 	uint32_t write_part_plus_one;
-	uint32_t write_reserved;
+	uint32_t write_caps;
 	uint64_t write_first;
 	struct {
 		volatile uint32_t request;
@@ -117,6 +132,7 @@ struct loader_block {
 		uint32_t reserved;
 		int64_t status;
 		uint64_t served, failed, bytes, ticks;
+		uint64_t write_ticks, flush_ticks, flushes, back_ticks;
 	} answer __attribute__((aligned(128)));
 	struct loader_block_part part[BLOCK_MAX_PARTS] __attribute__((aligned(128)));
 	/* the loader's offer of an area for this kernel's own transfer request list, and UEFI's list */
@@ -204,6 +220,14 @@ static int ufs_var_busy_pid;
 
 /* ufs_write=1 and the one partition it is for: everything else answers EROFS as it always did */
 static int ufs_write_part = -1;
+/*
+ * ufs_bwrite=1 (with ufs_write=1): the block device of that partition takes writes too, under the
+ * same bounds as the character device (whole blocks, from UFS_WRITE_FIRST on) -- for a filesystem
+ * mounted from it that writes (the writable APFS data container, miscfs/apfs/apfs_rw.c).
+ */
+static bool ufs_bwrite;
+/* the loader can flush apart from writing, and apfs_rw_old=1 has not asked for every write to flush as it did */
+static bool ufs_bwrite_barriers;
 static volatile bool ufs_write_busy;            /* a write of ours has this kernel's list out: not a failure */
 static bool ufs_write_out, ufs_write_was_native;        /* the list is out for writing, and was in before */
 static uint64_t ufs_writes, ufs_write_bytes, ufs_write_errors, ufs_write_refused;
@@ -318,8 +342,10 @@ ufs_request(uint32_t op, uint32_t part, uint64_t lba, uint64_t count, uint8_t *d
 		 * The data into the buffer and out of this core's cache before the request is raised:
 		 * core 0 drops its own lines of the buffer and hands it to UEFI's driver.
 		 */
-		memcpy(ufs_buffer, src, (size_t)bytes);
-		FlushPoC_DcacheRegion((vm_offset_t)ufs_buffer, (size_t)bytes);
+		if (op != BLOCK_OP_FLUSH) {
+			memcpy(ufs_buffer, src, (size_t)bytes);
+			FlushPoC_DcacheRegion((vm_offset_t)ufs_buffer, (size_t)bytes);
+		}
 		ufs_last_part = ~0u;
 	}
 	ufs_page->ask.part = part;
@@ -363,11 +389,14 @@ ufs_request(uint32_t op, uint32_t part, uint64_t lba, uint64_t count, uint8_t *d
 	if (status != 0) {
 		printf("ufs: %s: blocks %llu..%llu: the loader's %s failed (status %llx)\n",
 		    ufs_page->part[part].name, lba, lba + count - 1,
-		    op == BLOCK_OP_WRITE ? "write" : "read", (uint64_t)status);
+		    op == BLOCK_OP_READ ? "read" : op == BLOCK_OP_FLUSH ? "flush" : "write", (uint64_t)status);
 		ufs_errors++;
 		return EIO;
 	}
-	if (op == BLOCK_OP_WRITE) {
+	if (op == BLOCK_OP_FLUSH) {
+		return 0;
+	}
+	if (op != BLOCK_OP_READ) {
 		/* the loader has read the blocks back and found them the same */
 		ufs_writes++;
 		ufs_write_bytes += bytes;
@@ -554,6 +583,27 @@ ufs_read(uint32_t part, uint64_t offset, uint8_t *dst, uint64_t len)
 	return ufs_read_mailbox(part, offset, dst, len);
 }
 
+static uint32_t ufs_entry(const char *name);
+
+/* Bytes of a partition by its name, for a driver that keeps its firmware there (shennong_bt.c) */
+int
+redwood_ufs_read_named(const char *name, uint64_t offset, void *dst, uint64_t length)
+{
+	uint32_t part;
+
+	if (!ufs_ready) {
+		return EBUSY;
+	}
+	part = ufs_entry(name);
+	if (part >= BLOCK_MAX_PARTS) {
+		return ENOENT;
+	}
+	if (offset > ufs_part_bytes(part) || length > ufs_part_bytes(part) - offset) {
+		return EINVAL;
+	}
+	return ufs_read(part, offset, dst, length);
+}
+
 /*
  * Whole blocks [offset, offset + len) of the one partition that takes writes, from src, through
  * the loader. This kernel's own driver never writes -- its whitelist of commands has no write in
@@ -563,7 +613,7 @@ ufs_read(uint32_t part, uint64_t offset, uint8_t *dst, uint64_t len)
  * is in memory (ramfs) and only its copy for the next boot is written here.
  */
 static int
-ufs_write(uint32_t part, uint64_t offset, const uint8_t *src, uint64_t len)
+ufs_write(uint32_t op, uint32_t part, uint64_t offset, const uint8_t *src, uint64_t len)
 {
 	uint64_t nbs, per;
 	int error = 0;
@@ -612,7 +662,7 @@ ufs_write(uint32_t part, uint64_t offset, const uint8_t *src, uint64_t len)
 			/* it did not go out after all: UEFI's driver must not be asked to ring */
 			error = EIO;
 		} else {
-			error = ufs_request(BLOCK_OP_WRITE, part, offset / nbs, count, NULL, src);
+			error = ufs_request(op, part, offset / nbs, count, NULL, src);
 		}
 		lck_mtx_unlock(&ufs_lock);
 		offset += count * nbs;
@@ -624,6 +674,45 @@ ufs_write(uint32_t part, uint64_t offset, const uint8_t *src, uint64_t len)
 		ufs_write_errors++;
 	}
 	return error;
+}
+
+/*
+ * What the block device has been given so far is on the medium when this answers. Without
+ * ufs_bwrite_barriers every write was flushed by itself, and there is nothing to do.
+ */
+int
+redwood_ufs_sync(void)
+{
+	int error = 0;
+
+	if (!ufs_bwrite_barriers) {
+		return 0;
+	}
+	lck_mtx_lock(&ufs_write_mtx);
+	if (ufs_write_out) {
+		lck_mtx_lock(&ufs_lock);
+		if (ufshc_list_in()) {
+			error = EIO;
+		} else {
+			error = ufs_request(BLOCK_OP_FLUSH, (uint32_t)ufs_write_part, 0, 1, NULL, NULL);
+		}
+		lck_mtx_unlock(&ufs_lock);
+	}
+	lck_mtx_unlock(&ufs_write_mtx);
+	if (error != 0) {
+		ufs_write_errors++;
+	}
+	return error;
+}
+
+/* the loader's time on the writes so far, in ticks, for a report */
+void
+redwood_ufs_write_stats(uint64_t *write_ticks, uint64_t *flush_ticks, uint64_t *flushes, uint64_t *back_ticks)
+{
+	*write_ticks = ufs_page->answer.write_ticks;
+	*flush_ticks = ufs_page->answer.flush_ticks;
+	*flushes = ufs_page->answer.flushes;
+	*back_ticks = ufs_page->answer.back_ticks;
 }
 
 /* The writing over: this kernel's own transfer list back in, and reads through it again. */
@@ -650,7 +739,10 @@ ufs_open(dev_t dev, int flags, __unused int devtype, __unused proc_t p)
 		return ENXIO;
 	}
 	if (flags & FWRITE) {
-		return EROFS;           /* a block device of this driver never writes */
+		/* a block device of this driver never writes -- but darwin's, with ufs_bwrite=1 */
+		if (!ufs_bwrite || ufs_write_part < 0 || (uint32_t)minor(dev) != (uint32_t)ufs_write_part) {
+			return EROFS;
+		}
 	}
 	return 0;
 }
@@ -696,7 +788,19 @@ ufs_strategy(buf_t bp)
 		return;
 	}
 	if (!(buf_flags(bp) & B_READ)) {
-		buf_seterror(bp, EROFS);         /* this device never writes */
+		/* the block device writes only with ufs_bwrite=1, through ufs_write and its bounds */
+		if (!ufs_bwrite) {
+			buf_seterror(bp, EROFS);
+		} else {
+			offset = (uint64_t)buf_blkno(bp) * ufs_bsize[part];
+			/* a filesystem's writes: its own syncs (redwood_ufs_sync) put them in order */
+			error = ufs_write(ufs_bwrite_barriers ? BLOCK_OP_WRITE_NOFLUSH : BLOCK_OP_WRITE, part, offset,
+			    (const uint8_t *)buf_dataptr(bp), buf_count(bp));
+			buf_setresid(bp, error ? buf_count(bp) : 0);
+			if (error) {
+				buf_seterror(bp, error);
+			}
+		}
 		buf_biodone(bp);
 		return;
 	}
@@ -852,7 +956,7 @@ ufs_cwrite(dev_t dev, struct uio *uio, __unused int ioflag)
 		}
 		error = uiomove((caddr_t)bounce, (int)want, uio);
 		if (error == 0) {
-			error = ufs_write(part, (uint64_t)at, bounce, (uint64_t)want);
+			error = ufs_write(BLOCK_OP_WRITE, part, (uint64_t)at, bounce, (uint64_t)want);
 			if (error != 0) {
 				/* these bytes did not go in: the write is to say so, not to count them */
 				uio_setoffset(uio, at);
@@ -1438,12 +1542,209 @@ SYSCTL_QUAD(_kern_redwood, OID_AUTO, ufs_native_fallbacks, CTLFLAG_RD | CTLFLAG_
 
 /* ---- bringing it up ---- */
 
+/*
+ * ---- the host pipe ----
+ *
+ * /dev/hostpipe: a byte stream to and from the host over the USB cable, through the loader, which
+ * answers the host's "oem pipe-w"/"oem pipe-r" while this kernel runs (xnuloader/loader.c,
+ * struct loader_pipe: its address is pipe_pa= on the command line). Two rings, each counter written
+ * by one side only; mapped uncached here. One opener at a time (usbfsd: the phone's files on the Mac).
+ * A read waits for at least one byte, a write until all of it is in; both look every millisecond
+ * while the other side is busy, every 10 once it has been quiet for a second.
+ */
+#define PIPE_MAGIC      0x2145504950555358ULL  /* "XSUPIPE!" */
+#define PIPE_VERSION    1
+struct loader_pipe {
+	uint64_t magic;
+	uint32_t version, size;
+	uint64_t ring_size, h2p_pa, p2h_pa;
+	uint64_t pad0[3];
+	volatile uint64_t h2p_head, pad1[7];
+	volatile uint64_t h2p_tail, pad2[7];
+	volatile uint64_t p2h_head, pad3[7];
+	volatile uint64_t p2h_tail, pad4[7];
+	volatile uint64_t kernel_open, pad5[7];
+};
+static volatile struct loader_pipe *pipe_page;
+static volatile uint8_t *pipe_h2p, *pipe_p2h;
+static uint64_t pipe_ring;
+static int pipe_busy;
+static uint64_t pipe_last_traffic;
+
+static void
+pipe_wait(int *error)
+{
+	struct timespec ts = { 0, 1000 * 1000 };
+	uint64_t now = mach_absolute_time(), quiet;
+
+	absolutetime_to_nanoseconds(now - pipe_last_traffic, &quiet);
+	if (quiet > 1000ULL * 1000 * 1000) {
+		ts.tv_nsec = 10 * 1000 * 1000;
+	}
+	*error = msleep((caddr_t)&pipe_page, NULL, PCATCH | PRIBIO, "hostpipe", &ts);
+	if (*error == EWOULDBLOCK) {
+		*error = 0;
+	}
+}
+
+static int
+pipe_open(dev_t dev, int flags, int devtype, proc_t p)
+{
+#pragma unused(dev, flags, devtype, p)
+	if (pipe_page == NULL) {
+		return ENXIO;
+	}
+	if (!os_atomic_cmpxchg(&pipe_busy, 0, 1, acquire)) {
+		return EBUSY;
+	}
+	pipe_page->kernel_open = pipe_page->kernel_open + 1;
+	pipe_last_traffic = mach_absolute_time();
+	return 0;
+}
+
+static int
+pipe_close(dev_t dev, int flags, int devtype, proc_t p)
+{
+#pragma unused(dev, flags, devtype, p)
+	os_atomic_store(&pipe_busy, 0, release);
+	return 0;
+}
+
+static int
+pipe_read(dev_t dev, struct uio *uio, int ioflag)
+{
+#pragma unused(dev)
+	int error = 0;
+	uint64_t head, tail, have;
+
+	for (;;) {
+		head = pipe_page->h2p_head;
+		tail = pipe_page->h2p_tail;
+		if (head != tail) {
+			break;
+		}
+		if (ioflag & IO_NDELAY) {
+			return EWOULDBLOCK;
+		}
+		pipe_wait(&error);
+		if (error) {
+			return error;
+		}
+	}
+	__builtin_arm_dmb(0xf);         /* the bytes after the count that says they are there */
+	have = head - tail;
+	if (have > pipe_ring) {
+		return EIO;             /* not a count of the loader's */
+	}
+	while (have != 0 && uio_resid(uio) > 0 && error == 0) {
+		uint64_t at = tail % pipe_ring, n = pipe_ring - at;
+		if (n > have) {
+			n = have;
+		}
+		if (n > (uint64_t)uio_resid(uio)) {
+			n = (uint64_t)uio_resid(uio);
+		}
+		error = uiomove((const char *)(uintptr_t)(pipe_h2p + at), (int)n, uio);
+		tail += n;
+		have -= n;
+	}
+	__builtin_arm_dmb(0xf);
+	pipe_page->h2p_tail = tail;
+	pipe_last_traffic = mach_absolute_time();
+	return error;
+}
+
+static int
+pipe_write(dev_t dev, struct uio *uio, int ioflag)
+{
+#pragma unused(dev, ioflag)
+	int error = 0;
+
+	while (uio_resid(uio) > 0) {
+		uint64_t head = pipe_page->p2h_head, tail = pipe_page->p2h_tail, room = pipe_ring - (head - tail);
+
+		if (head - tail > pipe_ring) {
+			return EIO;
+		}
+		if (room == 0) {
+			pipe_wait(&error);
+			if (error) {
+				return error;
+			}
+			continue;
+		}
+		while (room != 0 && uio_resid(uio) > 0) {
+			uint64_t at = head % pipe_ring, n = pipe_ring - at;
+			if (n > room) {
+				n = room;
+			}
+			if (n > (uint64_t)uio_resid(uio)) {
+				n = (uint64_t)uio_resid(uio);
+			}
+			error = uiomove((char *)(uintptr_t)(pipe_p2h + at), (int)n, uio);
+			if (error) {
+				return error;
+			}
+			head += n;
+			room -= n;
+		}
+		__builtin_arm_dmb(0xf);
+		pipe_page->p2h_head = head;
+		pipe_last_traffic = mach_absolute_time();
+	}
+	return 0;
+}
+
+static const struct cdevsw pipe_cdevsw = {
+	.d_open = pipe_open, .d_close = pipe_close, .d_read = pipe_read, .d_write = pipe_write,
+	.d_ioctl = eno_ioctl, .d_stop = eno_stop, .d_reset = eno_reset, .d_ttys = NULL, .d_select = eno_select,
+	.d_mmap = eno_mmap, .d_strategy = eno_strat, .d_reserved_1 = eno_getc, .d_reserved_2 = eno_putc, .d_type = 0,
+};
+
+static void
+redwood_pipe_init(void)
+{
+	uint64_t pa = 0;
+	volatile struct loader_pipe *page;
+	int major;
+
+	if (!PE_parse_boot_argn("pipe_pa", &pa, sizeof(pa)) || pa == 0) {
+		return;                 /* an older loader */
+	}
+	page = (volatile struct loader_pipe *)(ml_io_map_unmappable((vm_offset_t)(pa & ~(UFS_PAGE - 1)),
+	    ((pa & (UFS_PAGE - 1)) + sizeof(struct loader_pipe) + UFS_PAGE - 1) & ~(UFS_PAGE - 1), VM_WIMG_WCOMB) +
+	    (pa & (UFS_PAGE - 1)));
+	if (page->magic != PIPE_MAGIC || page->version != PIPE_VERSION || page->size != sizeof(struct loader_pipe) ||
+	    page->ring_size == 0 || page->ring_size > (4u << 20) || page->h2p_pa == 0 || page->p2h_pa == 0) {
+		printf("hostpipe: the loader's page at %llx is not one this kernel knows\n", pa);
+		return;
+	}
+	pipe_ring = page->ring_size;
+	/* (the loader's alignment is 8 KB at most: whole pages around each ring) */
+	pipe_h2p = (volatile uint8_t *)(ml_io_map_unmappable((vm_offset_t)(page->h2p_pa & ~(UFS_PAGE - 1)),
+	    ((page->h2p_pa & (UFS_PAGE - 1)) + pipe_ring + UFS_PAGE - 1) & ~(UFS_PAGE - 1), VM_WIMG_WCOMB) +
+	    (page->h2p_pa & (UFS_PAGE - 1)));
+	pipe_p2h = (volatile uint8_t *)(ml_io_map_unmappable((vm_offset_t)(page->p2h_pa & ~(UFS_PAGE - 1)),
+	    ((page->p2h_pa & (UFS_PAGE - 1)) + pipe_ring + UFS_PAGE - 1) & ~(UFS_PAGE - 1), VM_WIMG_WCOMB) +
+	    (page->p2h_pa & (UFS_PAGE - 1)));
+	major = cdevsw_add(-1, &pipe_cdevsw);
+	if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0600, "hostpipe") == NULL) {
+		printf("hostpipe: no device\n");
+		return;
+	}
+	pipe_page = page;
+	printf("hostpipe: /dev/hostpipe, rings of %llu KB at %llx (host, %llu in so far) and %llx (phone, %llu)\n",
+	    pipe_ring >> 10, page->h2p_pa, page->h2p_head, page->p2h_pa, page->p2h_head);
+}
+
 void
 redwood_ufs_init(void)
 {
 	uint64_t pa = 0, buffer_pa;
 	uint32_t check = 0, made = 0;
 	vm_offset_t base;
+
+	redwood_pipe_init();         /* (needs no storage: before the return just below) */
 
 	if (!PE_parse_boot_argn("ufs_shared_pa", &pa, sizeof(pa)) || pa == 0) {
 		return;                 /* the loader was not asked for ufs=2: there is nothing to read through */
@@ -1499,6 +1800,18 @@ redwood_ufs_init(void)
 	check = 0;
 	if (PE_parse_boot_argn("ufs_write", &check, sizeof(check)) && check == 1) {
 		uint32_t offered = ufs_page->write_part_plus_one;
+		uint64_t lba = 0, blocks = 0;
+
+		/* this phone's darwin, when the command line names it (above, UFS_DARWIN_FIRST) */
+		if (PE_parse_boot_argn("darwin_lba", &lba, sizeof(lba)) && PE_parse_boot_argn("darwin_blocks", &blocks, sizeof(blocks))) {
+			if (blocks >= UFS_DARWIN_BLOCKS_LEAST) {
+				ufs_darwin_first = lba;
+				ufs_darwin_blocks = blocks;
+			} else {
+				printf("ufs: darwin_blocks=%llu is less than the %llu the layout needs: ignored\n", blocks,
+				    UFS_DARWIN_BLOCKS_LEAST);
+			}
+		}
 
 		if (offered == 0 || offered > ufs_parts || ufs_page->write_first != UFS_WRITE_FIRST) {
 			printf("ufs: the loader offers no partition to write into (ufs_write=1 on its command "
@@ -1536,6 +1849,17 @@ redwood_ufs_init(void)
 			printf("ufs: /dev/rufs_darwin takes writes, whole blocks from %llu on (%llu MB of it); "
 			    "everything else of the storage is read only\n", UFS_WRITE_FIRST,
 			    (UFS_DARWIN_BLOCKS - UFS_WRITE_FIRST) * 4096 >> 20);
+			check = 0;
+			if (PE_parse_boot_argn("ufs_bwrite", &check, sizeof(check)) && check == 1) {
+				uint32_t old = 0;
+
+				ufs_bwrite = true;
+				(void)PE_parse_boot_argn("apfs_rw_old", &old, sizeof(old));
+				ufs_bwrite_barriers = (ufs_page->write_caps & BLOCK_CAP_BARRIERS) != 0 && old == 0;
+				printf("ufs: block device writes %s\n", ufs_bwrite_barriers ? "flushed at the filesystem's syncs" :
+				    "flushed one by one");
+				printf("ufs: /dev/ufs_darwin, the block device, takes them too (ufs_bwrite=1)\n");
+			}
 		} else {
 			printf("ufs: nothing takes writes: darwin is not among the partitions\n");
 		}
