@@ -135,6 +135,7 @@ bsd/miscfs/packfs/packfs_vfsops.c	standard
 bsd/miscfs/packfs/packfs_vnops.c	standard
 bsd/miscfs/packfs/packfs_zstd.c	standard
 bsd/dev/redwood_wifi.c		standard
+bsd/dev/macan_sta.c		standard
 bsd/dev/macan_lx.c		standard
 bsd/dev/waffle_wlan.c		standard
 bsd/dev/waffle_firmware.c	standard
@@ -146,7 +147,6 @@ bsd/dev/redwood_apfs_check.c	optional apfs
 bsd/dev/redwood_sound.c		standard
 bsd/dev/redwood_qmi.c		standard
 bsd/dev/redwood_wlfw.c		standard
-bsd/dev/redwood_sta.c		standard
 bsd/dev/dev_perfmon.c optional config_perfmon
 
 bsd/libkern/crc32.c			standard
