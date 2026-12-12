@@ -50,6 +50,16 @@ apfs_dev_read(void *ctx, uint64_t off, void *buf, size_t len)
 	char *out = buf;
 
 	off += dc->dc_base;
+	{
+		static int apfs_dev_read_prints;
+
+		if (apfs_dev_read_prints < 4) {
+			apfs_dev_read_prints++;
+			printf("apfs: read dev %x (major %d minor %d) off %llu len %zu devblock %u\n",
+			    (unsigned)dc->dc_devvp->v_rdev, major(dc->dc_devvp->v_rdev),
+			    minor(dc->dc_devvp->v_rdev), (unsigned long long)off, len, dc->dc_devblock);
+		}
+	}
 	if ((off % dc->dc_devblock) != 0) {
 		return EINVAL;
 	}
