@@ -1009,11 +1009,20 @@ apfs_mount_common(mount_t mp, vnode_t devvp, vfs_context_t ctx, uint32_t contain
 	uint64_t devblocks = 0, nx_size = 0;
 	int error;
 
-	if (VNOP_IOCTL(devvp, DKIOCGETBLOCKSIZE, (caddr_t)&devblock, 0, ctx) != 0 ||
-	    devblock == 0 || (APFS_META_CHUNK % devblock) != 0) {
-		return EINVAL;
+	{
+		int e1 = VNOP_IOCTL(devvp, DKIOCGETBLOCKSIZE, (caddr_t)&devblock, 0, ctx);
+
+		printf("apfs: DKIOCGETBLOCKSIZE err %d, block %u, meta chunk %u\n", e1, devblock,
+		    (unsigned)APFS_META_CHUNK);
+		if (e1 != 0 || devblock == 0 || (APFS_META_CHUNK % devblock) != 0) {
+			return EINVAL;
+		}
 	}
-	(void)VNOP_IOCTL(devvp, DKIOCGETBLOCKCOUNT, (caddr_t)&devblocks, 0, ctx);
+	{
+		int e2 = VNOP_IOCTL(devvp, DKIOCGETBLOCKCOUNT, (caddr_t)&devblocks, 0, ctx);
+
+		printf("apfs: DKIOCGETBLOCKCOUNT err %d, blocks %llu\n", e2, (unsigned long long)devblocks);
+	}
 
 	am = kalloc_type(struct apfs_mount, Z_WAITOK | Z_ZERO);
 	if (am == NULL) {
