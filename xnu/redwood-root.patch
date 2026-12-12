@@ -42,3 +42,20 @@
  	if ((service = IOService::waitForMatchingService(matching, bsdWait))) {
  		OSSafeReleaseNULL(service);
  	} else {
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -460,6 +460,14 @@
+ 		if (strncmp(dev_path, RAMDEV, strlen(RAMDEV)) == 0) {
+ 			is_ramdisk = true;
+ 		}
++		/*
++		 * A root on the port's own storage window (rd=ufs_NAME, the darwin partition) is a
++		 * port-managed root like the ramdisk: its seal is ours, not Apple's, so the same
++		 * authentication step would refuse it with "rootvp not authenticated after mounting".
++		 */
++		if (strncmp(dev_path, "ufs_", 4) == 0) {
++			is_ramdisk = true;
++		}
+ 	}
+ 
+ 	zfree(ZV_NAMEI, dev_path);
