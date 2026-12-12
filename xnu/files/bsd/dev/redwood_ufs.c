@@ -1752,13 +1752,15 @@ redwood_pipe_init(void)
 }
 
 void
-redwood_ufs_init(void)
+redwood_ufs_early(void)
 {
 	uint64_t pa = 0, buffer_pa;
-	uint32_t check = 0, made = 0;
 	vm_offset_t base;
 
-	redwood_pipe_init();         /* (needs no storage: before the return just below) */
+	if (ufs_ready)
+		return;
+	if (ufs_page != NULL)
+		goto mapped;            /* the page is in, the device numbers too */
 
 	if (!PE_parse_boot_argn("ufs_shared_pa", &pa, sizeof(pa)) || pa == 0) {
 		return;                 /* the loader was not asked for ufs=2: there is nothing to read through */
@@ -1784,6 +1786,45 @@ redwood_ufs_init(void)
 	ufs_cmajor = ufs_bmajor < 0 ? -1 : cdevsw_add_with_bdev(-1, &ufs_cdevsw, ufs_bmajor);
 	if (ufs_cmajor < 0) {
 		printf("ufs: no device numbers to be had\n");
+		return;
+	}
+mapped:
+	;
+}
+
+/*
+ * Where the root is, when the command line names it: the darwin entry's block device. Called
+ * from the IOKit root search, before devfs is mounted; the page and the device numbers are
+ * enough for that.
+ */
+int
+redwood_ufs_root_dev(uint32_t *major, uint32_t *minor, uint64_t *bytes)
+{
+	if (ufs_page == NULL) {
+		redwood_ufs_early();
+	}
+	if (ufs_page == NULL || ufs_cmajor < 0) {
+		return ENXIO;
+	}
+	for (uint32_t i = 0; i < ufs_parts; i++) {
+		if (strncmp((const char *)ufs_page->part[i].name, "darwin", 7) == 0) {
+			*major = (uint32_t)ufs_bmajor;
+			*minor = i;
+			*bytes = ufs_page->part[i].blocks * ufs_page->part[i].block_size;
+			return 0;
+		}
+	}
+	return ENXIO;
+}
+
+void
+redwood_ufs_init(void)
+{
+	uint32_t check = 0, made = 0;
+
+	redwood_pipe_init();         /* (needs no storage: before the return just below) */
+	redwood_ufs_early();
+	if (ufs_page == NULL) {
 		return;
 	}
 	for (uint32_t i = 0; i < ufs_parts; i++) {

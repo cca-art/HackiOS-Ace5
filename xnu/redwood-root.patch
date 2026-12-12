@@ -1,0 +1,35 @@
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -690,6 +690,32 @@
+ 		bsdWait = kSecondScale / 10;
+ 	}
+ 
++	/*
++	 * A block device named on the command line (rd=ufs_darwin): the port's own UFS window.
++	 * The kernel's storage driver has no devfs entries yet -- bsd_init mounts the root before
++	 * devfs_kernel_mount() -- but it has the device numbers, which is all a mount by dev_t wants.
++	 */
++	{
++		char rdBlock[kMaxBootVar];
++
++		if (PE_parse_boot_argn("rd", rdBlock, sizeof(rdBlock)) && rdBlock[0] != 0 &&
++		    strncmp(rdBlock, "md", 2) != 0) {
++			extern "C" int redwood_ufs_root_dev(uint32_t *, uint32_t *, uint64_t *);
++			uint32_t rmaj = 0, rmin = 0;
++			uint64_t rbytes = 0;
++
++			if (redwood_ufs_root_dev(&rmaj, &rmin, &rbytes) == 0) {
++				strlcpy(rootName, rdBlock, rootNameSize);
++				*root = makedev(rmaj, rmin);
++				*oflags = 0;
++				IOLog("BSD root: %s (ufs, major %d minor %d, %llu bytes)\n",
++				    rootName, rmaj, rmin, rbytes);
++				return kIOReturnSuccess;
++			}
++			IOLog("BSD root: %s was named, but the storage driver cannot take it\n", rdBlock);
++		}
++	}
++
+ 	if ((service = IOService::waitForMatchingService(matching, bsdWait))) {
+ 		OSSafeReleaseNULL(service);
+ 	} else {

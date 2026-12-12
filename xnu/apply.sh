@@ -26,5 +26,8 @@ git checkout -q -b redwood "$TAG"
 [ "$(git rev-parse HEAD)" = "$BASE" ] || { echo "apply.sh: $TAG is $(git rev-parse HEAD), expected $BASE" >&2; false; }
 echo 'BUILD/' >> .git/info/exclude
 git apply --whitespace=nowarn "$HERE/redwood.patch"
+# The root-device branch for a block device named with rd=: a second patch, so that the first
+# one keeps the shape it was tested with (its context is what the change added).
+[ -s "$HERE/redwood-root.patch" ] && git apply --whitespace=nowarn "$HERE/redwood-root.patch"
 cp -a "$HERE/files/." .
 echo "apply.sh: $DIR: $TAG + $(grep -c '^diff --git' "$HERE/redwood.patch") changed and $(find "$HERE/files" -type f | wc -l) new files"
