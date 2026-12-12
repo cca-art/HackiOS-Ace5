@@ -55,9 +55,9 @@ apfs_dev_read(void *ctx, uint64_t off, void *buf, size_t len)
 
 		if (apfs_dev_read_prints < 4) {
 			apfs_dev_read_prints++;
-			printf("apfs: read dev %x (major %d minor %d) off %llu len %zu devblock %u\n",
-			    (unsigned)dc->dc_devvp->v_rdev, major(dc->dc_devvp->v_rdev),
-			    minor(dc->dc_devvp->v_rdev), (unsigned long long)off, len, dc->dc_devblock);
+			printf("apfs: probe read off %llu len %zu devblock %u base %llu\n",
+			    (unsigned long long)off, len, dc->dc_devblock,
+			    (unsigned long long)dc->dc_base);
 		}
 	}
 	if ((off % dc->dc_devblock) != 0) {
