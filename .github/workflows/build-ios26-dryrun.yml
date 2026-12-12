@@ -72,3 +72,13 @@ jobs:
         run: |
           find upstream -name 'mach.development*' -o -name 'mach.*' 2>/dev/null | head -5 || true
           ls -l upstream/xnu-src/*/BUILD/obj/*/mach.* 2>/dev/null || true
+
+      - name: 上传产物（loader + 内核）
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios26-giulia-loader-kernel
+          path: |
+            upstream/xnuloader/loader-phone.efi
+            upstream/xnu-src/xnu-12377.121.6/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837
+          if-no-files-found: error
