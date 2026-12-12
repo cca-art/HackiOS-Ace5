@@ -91,6 +91,16 @@ jobs:
             --stage kernel \
             --output out/giulia-kernel/hackios-giulia-kernel.img
 
+
+      - name: 构建存储写入 loader（darwin）
+        run: |
+          tools/ace5/build-loader.sh storage
+          python3 tools/ace5/pack-boot.py \
+            --mu "$ACE5_MU" \
+            --dtb "$PWD/local/device/device.dtb" \
+            --stage storage \
+            --output out/giulia-storage/hackios-giulia-storage.img
+
       - name: 汇总产物
         run: |
           echo "=== 产物 ==="
@@ -122,5 +132,6 @@ jobs:
           name: ace5-uefi-kernel
           path: |
             out/giulia-kernel/
+            out/giulia-storage/
             out/BUILD-INFO.txt
           if-no-files-found: error

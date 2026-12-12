@@ -20,7 +20,7 @@ ap = argparse.ArgumentParser(description=__doc__)
 ap.add_argument('--serial', required=True, help='Original ADB/bootloader serial')
 sub = ap.add_subparsers(dest='command', required=True)
 enter = sub.add_parser('enter', help='Temporary boot into the giulia loader')
-enter.add_argument('--stage', choices=['diagnostic', 'kernel'], default='diagnostic')
+enter.add_argument('--stage', choices=['diagnostic', 'kernel', 'storage'], default='diagnostic')
 ramdisk = sub.add_parser('ramdisk', help='Upload a system image to RAM')
 ramdisk.add_argument('--image', type=Path, help='Explicit local system APFS image; defaults to userland/system.apfs')
 run = sub.add_parser('run', help='Run single-core iOS, then save logs and framebuffer')
@@ -85,10 +85,11 @@ def getvar(key):
     return m.group(1).strip() if m else ''
 
 def ensure_loader(kernel=False):
+    want = 'enabled' if kernel == 'storage' else 'disabled'
     if (getvar('product') != 'xnuloader' or getvar('platform') != 'giulia' or
-            getvar('storage-writes') != 'disabled'):
+            getvar('storage-writes') != want):
         raise RuntimeError('Requires the guarded giulia loader built by these tools')
-    if kernel and getvar('build-stage') != 'kernel':
+    if kernel and kernel is True and getvar('build-stage') != 'kernel':
         raise RuntimeError('Diagnostic loader cannot execute XNU; enter --stage kernel first')
 
 def wait_device(serial):
@@ -124,10 +125,11 @@ def screenshot():
 
 try:
     if args.command == 'enter':
-        directory = ROOT / ('out/giulia' if args.stage == 'diagnostic' else 'out/giulia-kernel')
+        directory = ROOT / ('out/giulia' if args.stage == 'diagnostic' else 'out/giulia-storage' if args.stage == 'storage' else 'out/giulia-kernel')
         image = directory / f'hackios-giulia-{args.stage}.img'
         manifest = json.loads(image.with_suffix('.json').read_text())
-        if (manifest['stage'] != args.stage or manifest['allowed_partition_write'] != ['logdump'] or
+        allowed = ['darwin'] if args.stage == 'storage' else ['logdump']
+        if (manifest['stage'] != args.stage or manifest['allowed_partition_write'] != allowed or
                 hashlib.sha256(image.read_bytes()).hexdigest() != manifest['sha256']):
             raise RuntimeError('Image manifest or SHA-256 mismatch')
         adb = ['adb', '-s', args.serial]
@@ -142,7 +144,7 @@ try:
                 raise RuntimeError('Unexpected or locked bootloader')
         print(call(stock + ['boot', str(image)], timeout=60), flush=True)
         wait_device('xnuloader')
-        ensure_loader(kernel=args.stage == 'kernel')
+        ensure_loader(kernel='storage' if args.stage == 'storage' else args.stage == 'kernel')
         print('Giulia loader ready; Android partitions were not flashed.')
     elif args.command == 'ramdisk':
         ensure_loader(kernel=True)
