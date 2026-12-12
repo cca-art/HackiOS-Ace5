@@ -1845,7 +1845,7 @@ redwood_ufs_init(void)
 	}
 	ufs_ready = true;
 	printf("ufs: %u partitions of the phone's storage as /dev/ufs_NAME and /dev/rufs_NAME, read only, "
-	    "through the loader's page at %llx and its %u KB buffer\n", made, pa, ufs_buffer_size >> 10);
+	    "through the loader's page and its %u KB buffer\n", made, ufs_buffer_size >> 10);
 
 	/*
 	 * ufs_write=1: /dev/rufs_darwin takes writes, past the iOS volume and the cryptexes. darwin

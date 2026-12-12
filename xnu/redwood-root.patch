@@ -1,6 +1,16 @@
 --- a/iokit/bsddev/IOKitBSDInit.cpp
 +++ b/iokit/bsddev/IOKitBSDInit.cpp
-@@ -690,6 +690,32 @@
+@@ -651,6 +651,9 @@
+ 	return true;
+ }
+ 
++/* the port's storage driver: where the root is when the command line names it */
++extern "C" int redwood_ufs_root_dev(uint32_t *, uint32_t *, uint64_t *);
++
+ kern_return_t
+ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+     dev_t * root, u_int32_t * oflags )
+@@ -690,6 +693,31 @@
  		bsdWait = kSecondScale / 10;
  	}
  
@@ -14,7 +24,6 @@
 +
 +		if (PE_parse_boot_argn("rd", rdBlock, sizeof(rdBlock)) && rdBlock[0] != 0 &&
 +		    strncmp(rdBlock, "md", 2) != 0) {
-+			extern "C" int redwood_ufs_root_dev(uint32_t *, uint32_t *, uint64_t *);
 +			uint32_t rmaj = 0, rmin = 0;
 +			uint64_t rbytes = 0;
 +
