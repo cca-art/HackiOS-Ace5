@@ -742,8 +742,9 @@ ufs_write_restore(void)
 static int
 ufs_open(dev_t dev, int flags, __unused int devtype, __unused proc_t p)
 {
-	if (!ufs_ready || (uint32_t)minor(dev) >= ufs_parts || (ufs_page->part[minor(dev)].flags & BLOCK_PART_UNIT)) {
-		return ENXIO;
+	if (ufs_page == NULL || (uint32_t)minor(dev) >= ufs_parts ||
+	    (ufs_page->part[minor(dev)].flags & BLOCK_PART_UNIT)) {
+		return ENXIO;           /* the page is enough: the root is mounted before devfs exists */
 	}
 	if (flags & FWRITE) {
 		/* a block device of this driver never writes -- but darwin's, with ufs_bwrite=1 */
@@ -789,7 +790,7 @@ ufs_strategy(buf_t bp)
 	uint64_t offset, len, size;
 	int error;
 
-	if (!ufs_ready || part >= ufs_parts) {
+	if (ufs_page == NULL || part >= ufs_parts) {
 		buf_seterror(bp, ENXIO);
 		buf_biodone(bp);
 		return;
@@ -898,7 +899,7 @@ ufs_cread(dev_t dev, struct uio *uio, __unused int ioflag)
 	uint8_t *bounce;
 	int error = 0;
 
-	if (!ufs_ready || part >= ufs_parts) {
+	if (ufs_page == NULL || part >= ufs_parts) {
 		return ENXIO;
 	}
 	size = ufs_part_bytes(part);
