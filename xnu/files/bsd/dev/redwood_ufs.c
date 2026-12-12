@@ -489,13 +489,20 @@ ufs_read_mailbox(uint32_t part, uint64_t offset, uint8_t *dst, uint64_t len)
 	}
 	lck_mtx_lock(&ufs_lock);
 	if (ufshc_list_in()) {
-		/* this kernel's own transfer list is in the controller: UEFI's driver must not be asked to ring */
+		/*
+		 * This kernel's own transfer list is in the controller: UEFI's driver must not ring. The
+		 * init left it there after reading the superblock, and every read since was refused here.
+		 * Put it back once, then ask the loader: reads want the loader's way when the writer is not
+		 * using it, and a writer puts the list out again for its own.
+		 */
 		if (ufs_mailbox_refused++ < 4) {
-			printf("ufs: %s: not asked of the loader while this kernel's own transfer list is in\n",
+			printf("ufs: %s: the list is in: putting it back for the loader\n",
 			    ufs_page->part[part].name);
 		}
-		lck_mtx_unlock(&ufs_lock);
-		return EIO;
+		if (ufshc_switch_out("a read through the loader") != 0) {
+			lck_mtx_unlock(&ufs_lock);
+			return EIO;
+		}
 	}
 	while (len > 0 && error == 0) {
 		uint64_t first = offset / nbs, skip = offset % nbs;
