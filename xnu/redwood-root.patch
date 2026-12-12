@@ -74,3 +74,13 @@
  	bsd_init_kprintf("calling VFS_ROOT\n");
  	/* Get the vnode for '/'.  Set fdp->fd_fd.fd_cdir to reference it. */
  	if (VFS_ROOT(mountlist.tqh_first, &init_rootvnode, vfs_context_kernel())) {
+--- a/bsd/vfs/vfs_subr.c
++++ b/bsd/vfs/vfs_subr.c
+@@ -1264,6 +1264,7 @@
+ 			error = VFS_MOUNT(mp, rootvp, 0, ctx);
+ 		}
+ 
++		printf("vfs_mountroot: %s -> %d\n", vfsp->vfc_name, error);
+ 		if (!error) {
+ 			if (bdevvp_rootvp != rootvp) {
+ 				/*
