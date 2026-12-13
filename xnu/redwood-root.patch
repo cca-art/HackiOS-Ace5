@@ -10,7 +10,7 @@
  kern_return_t
  IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
      dev_t * root, u_int32_t * oflags )
-@@ -690,6 +693,31 @@
+@@ -690,6 +693,54 @@
  		bsdWait = kSecondScale / 10;
  	}
  
@@ -28,6 +28,29 @@
 +			uint64_t rbytes = 0;
 +
 +			if (redwood_ufs_root_dev(&rmaj, &rmin, &rbytes) == 0) {
++				/*
++				 * The loader's RAM disks become /dev/md0 and /dev/md1 further down, past this
++				 * return; stage0 mounts the small root from /dev/md1, so make them here first.
++				 */
++				{
++					IORegistryEntry *re = IORegistryEntry::fromPath("/chosen/memory-map", gIODTPlane);
++
++					if (re != NULL) {
++						const char *names[2] = { "RAMDisk", "RAMDisk1" };
++
++						for (int n = 0; n < 2; n++) {
++							OSData *d = (OSData *)re->getProperty(names[n]);
++							if (d != NULL && d->getLength() >= 2 * sizeof(uintptr_t)) {
++								uintptr_t *p = (uintptr_t *)d->getBytesNoCopy();
++								if (p[1] <= (((uint64_t)UINT_MAX) << 12)) {
++									(void)mdevadd(-1, ml_static_ptovirt(p[0]) >> 12,
++									    (unsigned int)(p[1] >> 12), 0);
++								}
++							}
++						}
++						re->release();
++					}
++				}
 +				strlcpy(rootName, rdBlock, rootNameSize);
 +				*root = makedev(rmaj, rmin);
 +				*oflags = 0;
