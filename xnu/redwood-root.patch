@@ -97,6 +97,32 @@
  	bsd_init_kprintf("calling VFS_ROOT\n");
  	/* Get the vnode for '/'.  Set fdp->fd_fd.fd_cdir to reference it. */
  	if (VFS_ROOT(mountlist.tqh_first, &init_rootvnode, vfs_context_kernel())) {
+@@ -1090,6 +1106,25 @@
+ 
+ 	bsd_init_kprintf("bsd_do_post - done");
+ 
++	/*
++	 * The command line user space reads says how the kernel was booted: an rd=ufs_* root is the
++	 * port's storage, but the device's boot tasks assume a real device (the keybag one reboots
++	 * without a SEP). Say rd=md0 instead, which is what launchd reads to leave those out; the
++	 * kernel has mounted the root already and does not look at rd= again.
++	 */
++	{
++		char *cmd = PE_boot_args();
++		char *p = (cmd != NULL) ? strstr(cmd, "rd=ufs_") : NULL;
++
++		if (p != NULL) {
++			p[3] = 'm';
++			p[4] = 'd';
++			p[5] = '0';
++			for (char *q = p + 6; *q != 0 && *q != ' '; q++) {
++				*q = ' ';
++			}
++		}
++	}
+ 	load_init_program(p);
+ 	lock_trace = 1;
+ }
 --- a/bsd/vfs/vfs_subr.c
 +++ b/bsd/vfs/vfs_subr.c
 @@ -1264,6 +1264,7 @@
