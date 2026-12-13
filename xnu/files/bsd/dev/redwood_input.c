@@ -399,7 +399,15 @@ redwood_input_init(void)
 	exit_call = thread_call_allocate(exit_hold_elapsed, NULL);
 	redwood_cpufreq_init();
 	redwood_virtio_input_init();
-	redwood_goodix_init();
+	{
+		uint32_t goodix = 1;
+
+		/* touch_goodix=0: this board's panel is not Goodix's, leave its driver out */
+		(void)PE_parse_boot_argn("touch_goodix", &goodix, sizeof(goodix));
+		if (goodix) {
+			redwood_goodix_init();
+		}
+	}
 	giulia_s3910_init();
 	redwood_buttons_init();
 	redwood_battery_init();
