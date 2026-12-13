@@ -84,3 +84,28 @@
  		if (!error) {
  			if (bdevvp_rootvp != rootvp) {
  				/*
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -7105,6 +7105,22 @@
+ 	mach_vm_size_t map_page_size = vm_map_page_size(map);
+ 
+ 	(void) mach_vm_allocate_kernel(map, &scratch_addr, map_page_size, VM_FLAGS_ANYWHERE, VM_KERN_MEMORY_NONE);
++	/*
++	 * A command line may name process 1 itself (init_path=/sbin/init): the port's own init does
++	 * the flash-root switch (root_apfs=DEV) before Apple's launchd, which a real volume needs.
++	 */
++	{
++		char init_override[128];
++
++		if (PE_parse_boot_argn("init_path", init_override, sizeof(init_override))) {
++			printf("load_init_program: attempting to load %s (init_path)\n", init_override);
++			error = load_init_program_at_path(p, (user_addr_t)scratch_addr, init_override);
++			if (!error) {
++				return;
++			}
++			printf("load_init_program: failed loading %s: errno %d\n", init_override, error);
++		}
++	}
+ #if CONFIG_MEMORYSTATUS
+ 	(void) memorystatus_init_at_boot_snapshot();
+ #endif /* CONFIG_MEMORYSTATUS */
