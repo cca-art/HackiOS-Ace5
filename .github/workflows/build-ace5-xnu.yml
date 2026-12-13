@@ -100,10 +100,9 @@ jobs:
             exit 1
           fi
 
-      - name: arm64e 时重建内核用的两个静态库
-        if: ${{ github.event.inputs.xnu_arch == 'arm64e' }}
+      - name: 重建内核用的两个静态库（跟随架构）
         env:
-          XNU_ARCH: arm64e
+          XNU_ARCH: ${{ github.event.inputs.xnu_arch || 'arm64' }}
         run: |
           xnu-deps/setup.sh --rebuild-libs
 
