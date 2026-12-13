@@ -150,3 +150,26 @@ index c97ea77..ca64562 100644
  	install_exception_hook();
  	wdt_arm();
  	screen_quiet = 1;
+diff --git a/xnuloader/loader_ramdisk.inc b/xnuloader/loader_ramdisk.inc
+index f0f368d..9c3f7c6 100644
+--- a/xnuloader/loader_ramdisk.inc
++++ b/xnuloader/loader_ramdisk.inc
+@@ -57,13 +57,16 @@ ramdisk_begin(const char *arguments)
+ {
+ 	uint64_t total, window;
+ 	struct payload_info pi;
++	/* giulia's free block is 9 GiB; the usual 768 MB reserve would keep the 8.4 GiB system image
++	 * out of it, and 384 MB is what a boot has needed here. */
++	uint64_t reserve = (PLAT == &platform_giulia) ? 0x18000000ULL : RESIDENT_RD_RESERVE;
+ 
+ 	if (!ramdisk_hex(&arguments, &total) || *arguments++ != ' ' ||
+ 	    !ramdisk_hex(&arguments, &window) || *arguments || !total ||
+ 	    (PLAT == &platform_annibale && total > MAX_RESIDENT_BOOT_SIZE) ||
+ 	    window > MAX_MEM_SIZE_LIMIT || (window & (BASE_ALIGN - 1)) ||
+-	    window <= RESIDENT_RD_OFFSET + RESIDENT_RD_RESERVE ||
+-	    total > window - RESIDENT_RD_OFFSET - RESIDENT_RD_RESERVE) {
++	    window <= RESIDENT_RD_OFFSET + reserve ||
++	    total > window - RESIDENT_RD_OFFSET - reserve) {
+ 		ramdisk_fail();
+ 		return "invalid ramdisk total/window";
+ 	}
