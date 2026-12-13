@@ -1,0 +1,105 @@
+diff --git a/xnuloader/loader_03_ufs_block_watch.inc b/xnuloader/loader_03_ufs_block_watch.inc
+index d68a82d..bbc523c 100644
+--- a/xnuloader/loader_03_ufs_block_watch.inc
++++ b/xnuloader/loader_03_ufs_block_watch.inc
+@@ -389,6 +389,67 @@ block_tables(void)
+ 	}
+ }
+ 
++/*
++ * A window of the first logical unit offered as a partition of its own: what the boot command line
++ * names with ufs_darwin_lba= and ufs_darwin_blocks=. Reads go to the unit at the window's offset;
++ * writes are refused the same way every partition but darwin_var's are.
++ */
++static efi_block_io *block_first_bio;
++static efi_block_media block_window_media;
++static efi_block_io block_window_io;
++static uint64_t block_window_start;
++
++static efi_status EFIAPI
++block_window_read(struct efi_block_io *self, uint32_t media_id, uint64_t lba, uint64_t size, void *buf)
++{
++	(void)self;
++	return block_first_bio->read_blocks(block_first_bio, media_id, block_window_start + lba, size, buf);
++}
++
++static uint64_t
++block_number(const char *s)
++{
++	uint64_t v = 0;
++
++	while (*s >= '0' && *s <= '9') {
++		v = v * 10 + (uint64_t)(*s - '0');
++		s++;
++	}
++	return v;
++}
++
++static void
++block_add_window(uint64_t lba, uint64_t blocks)
++{
++	struct loader_block_part *bp;
++
++	if (block_first_bio == NULL || blocks == 0 || block_shared.parts + 1 >= BLOCK_MAX_PARTS) {
++		return;
++	}
++	for (uint32_t i = 0; i < block_shared.parts; i++) {
++		if (memcmp(block_shared.part[i].name, "darwin", sizeof("darwin")) == 0) {
++			return;                 /* the phone has one: leave the table as it is */
++		}
++	}
++	bp = &block_shared.part[block_shared.parts];
++	memset(bp, 0, sizeof(*bp));
++	memcpy(bp->name, "darwin", sizeof("darwin"));
++	bp->block_size = block_first_bio->media->block_size;
++	bp->blocks = blocks;
++	bp->start_lba = lba;
++	bp->unit = 0;
++	bp->lun = 0;
++	block_window_media = *block_first_bio->media;
++	block_window_media.last_block = blocks - 1;
++	block_window_io = *block_first_bio;
++	block_window_io.media = &block_window_media;
++	block_window_io.read_blocks = block_window_read;
++	block_window_start = lba;
++	block_bios[block_shared.parts] = &block_window_io;
++	block_shared.parts++;
++	print("ufs: darwin from the command line: %d blocks from %d on (unit 0)\n", blocks, lba);
++}
++
+ static void
+ block_start(void)
+ {
+@@ -475,6 +536,7 @@ block_start(void)
+ 			block_io2_probe(handles[i], bio);
+ 		}
+ 	}
++	block_first_bio = nunits > 0 ? units[0].bio : NULL;
+ 	for (uint64_t u = 0; u < nunits; u++) {
+ 		struct loader_block_part *bp = &block_shared.part[block_shared.parts];
+ 		char *n = bp->name;
+diff --git a/xnuloader/loader_05_layout_run_kernel.inc b/xnuloader/loader_05_layout_run_kernel.inc
+index f9183b4..f34161c 100644
+--- a/xnuloader/loader_05_layout_run_kernel.inc
++++ b/xnuloader/loader_05_layout_run_kernel.inc
+@@ -553,6 +553,20 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 	}
+ 	if (ufs_requested >= 2) {
+ 		block_start();
++		{
++			uint64_t wl = 0, wb = 0;
++
++			for (const char *c = pi.cmdline; *c; c++) {
++				if (starts_with(c, "ufs_darwin_lba=")) {
++					wl = block_number(c + 15);
++				} else if (starts_with(c, "ufs_darwin_blocks=")) {
++					wb = block_number(c + 18);
++				}
++			}
++			if (wl != 0 && wb != 0) {
++				block_add_window(wl, wb);
++			}
++		}
+ 	}
+ 	if (checkpoint == CHECKPOINT_SELFTEST) {
+ 		kernel_mpidr = this_mpidr;

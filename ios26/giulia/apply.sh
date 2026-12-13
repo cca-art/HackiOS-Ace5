@@ -19,3 +19,9 @@ if 'platform_giulia' not in s:
 else:
     print('platform: already there')
 PY
+# The loader lends the iOS 26 kernel a darwin partition out of a window of the phone's userdata
+# (ufs_darwin_lba=/ufs_darwin_blocks=), since the Ace 5's GPT has none and is left alone.
+if [ -s "$HERE/loader-window.patch" ]; then
+	(cd "$ROOT" && git apply --whitespace=nowarn "$HERE/loader-window.patch") && \
+		echo "loader: darwin window support"
+fi
