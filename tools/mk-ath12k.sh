@@ -109,7 +109,7 @@ DRIVER="core hal wmi mac reg htc qmi dp dp_tx dp_rx dp_htt dp_peer debug ce peer
 WIFI7="core wmi ce hw hal_tx hal_rx dp_rx dp_tx dp dp_mon hal hal_qcn9274 hal_wcn7850 hal_qcc2072"
 W12=$ROOT/wifi/lx12
 LX="base 80211 wpa"
-CC="clang -target arm64-apple-ios16.5"
+CC="clang -target ${XNU_ARCH:-arm64}-apple-ios16.5"
 LD=$ROOT/xnu-deps/host/bin/ld64
 CFLAGS="-mkernel -mgeneral-regs-only -fno-builtin -fno-common -ffreestanding -fno-strict-aliasing
 	-funsigned-char -nostdinc -std=gnu17 -O2 -g -w -ferror-limit=0
