@@ -3,13 +3,15 @@
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=${1:-upstream}
+SRC=$(ls -d "$ROOT"/xnu-src/xnu-12377.121.6 2>/dev/null || true)
+[ -n "$SRC" ] || { echo "drivers.sh: no xnu-12377 source under $ROOT/xnu-src" >&2; exit 1; }
 D=$HERE/drivers
-cp -R "$D/bsd/dev/." "$ROOT/bsd/dev/"
-cp -R "$D/bsd/sys/." "$ROOT/bsd/sys/" 2>/dev/null || true
-mkdir -p "$ROOT/iokit/Kernel"
-cp -R "$D/iokit/Kernel/." "$ROOT/iokit/Kernel/" 2>/dev/null || true
+cp -R "$D/bsd/dev/." "$SRC/bsd/dev/"
+cp -R "$D/bsd/sys/." "$SRC/bsd/sys/" 2>/dev/null || true
+mkdir -p "$SRC/iokit/Kernel"
+cp -R "$D/iokit/Kernel/." "$SRC/iokit/Kernel/" 2>/dev/null || true
 
-python3 - "$ROOT" <<'PY'
+python3 - "$SRC" <<'PY'
 import pathlib, re, sys
 root = pathlib.Path(sys.argv[1])
 
