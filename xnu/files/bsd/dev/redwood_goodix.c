@@ -1458,11 +1458,18 @@ goodix_thread(__unused void *parameter, __unused wait_result_t result)
 	}
 	idle_looks = 80000 / poll_us;   /* a report read every 80 ms even with the line high, in case it is missed */
 
+	printf("goodix: thread start\n");
 	tlmm = ml_io_map(TLMM_PHYS, TLMM_SIZE);
+	printf("goodix: tlmm %p\n", (void *)tlmm);
 	gcc = ml_io_map(GCC_PHYS, GCC_SIZE);
+	printf("goodix: gcc %p\n", (void *)gcc);
 	se = ml_io_map(SE_PHYS, SE_SIZE);
+	printf("goodix: se %p\n", (void *)se);
 	rsc = ml_io_map(RSC_PHYS, RSC_SIZE);
+	printf("goodix: rsc %p\n", (void *)rsc);
 	cmd_db = ml_io_map_wcomb(CMD_DB_PHYS, CMD_DB_SIZE);      /* memory, not registers: no alignment rules */
+	printf("goodix: cmd_db %p\n", (void *)cmd_db);
+	printf("goodix: bringing up\n");
 
 	if (!bring_up()) {
 		printf("goodix: no %s touch screen\n", chip_name());
