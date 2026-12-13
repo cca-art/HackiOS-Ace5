@@ -117,7 +117,7 @@ gpio_output(unsigned pin, bool high, unsigned pull, unsigned ma)
 
 #define CMD_DB_PHYS             0x81c60000UL    /* sm8650: aop-cmd-db, from the platform's device tree */
 #define CMD_DB_SIZE             0x20000UL
-#define RSC_PHYS                0x18220000UL    /* the application processor's "DRV 2" */
+#define RSC_PHYS                0x18200000UL    /* the application processor's RSC (drv 2 inside it) */
 #define RSC_SIZE                0x10000UL
 #define TCS(reg)                (rsc + 0xd00 + (reg))           /* command slot set 0, an "active" one */
 #define TCS_IRQ_ENABLE          0x00
