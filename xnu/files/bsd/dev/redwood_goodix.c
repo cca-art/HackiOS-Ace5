@@ -42,7 +42,7 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
 extern kern_return_t thread_terminate(thread_t thread);
 
-static vm_offset_t tlmm, gcc, se, rsc, cmd_db;
+static vm_offset_t tlmm, gcc, se, rsc, cmd_db, tcs;
 
 static inline uint32_t
 rd(vm_offset_t address)
@@ -119,7 +119,8 @@ gpio_output(unsigned pin, bool high, unsigned pull, unsigned ma)
 #define CMD_DB_SIZE             0x20000UL
 #define RSC_PHYS                0x18200000UL    /* the application processor's RSC (drv 2 inside it) */
 #define RSC_SIZE                0x10000UL
-#define TCS(reg)                (rsc + 0xd00 + (reg))           /* command slot set 0, an "active" one */
+#define TCS_BASE                (RSC_PHYS + 0xd00UL)            /* command slot set 0, an "active" one */
+#define TCS(reg)                (tcs + (reg))
 #define TCS_IRQ_ENABLE          0x00
 #define TCS_IRQ_STATUS          0x04
 #define TCS_IRQ_CLEAR           0x08
@@ -1471,6 +1472,7 @@ goodix_thread(__unused void *parameter, __unused wait_result_t result)
 	se = ml_io_map(SE_PHYS, SE_SIZE);
 	printf("goodix: se %p\n", (void *)se);
 	rsc = ml_io_map(RSC_PHYS, RSC_SIZE);
+	tcs = ml_io_map(TCS_BASE, 0x400);
 	printf("goodix: rsc %p\n", (void *)rsc);
 	cmd_db = ml_io_map(CMD_DB_PHYS, CMD_DB_SIZE);           /* memory, not registers; a plain mapping reads it */
 	printf("goodix: cmd_db %p\n", (void *)cmd_db);
