@@ -115,7 +115,7 @@ gpio_output(unsigned pin, bool high, unsigned pull, unsigned ma)
 
 /* ---- the I/O supply (RPMh) ----------------------------------------------------------------------- */
 
-#define CMD_DB_PHYS             0x80860000UL
+#define CMD_DB_PHYS             0x81c60000UL    /* sm8650: aop-cmd-db, from the platform's device tree */
 #define CMD_DB_SIZE             0x20000UL
 #define RSC_PHYS                0x18220000UL    /* the application processor's "DRV 2" */
 #define RSC_SIZE                0x10000UL
@@ -163,13 +163,10 @@ rpmh_address(const char *name)
 {
 	const struct cmd_db_header *db = (const struct cmd_db_header *)cmd_db;
 	char id[8] = { 0 };
-	uint32_t use = 0;
+	uint32_t use = 1;
 
-	/*
-	 * The database is not readable on this board (its first byte faults, mapped either way),
-	 * and the regulators come up as the boot loader left them: no vote unless asked.
-	 */
-	if (!PE_parse_boot_argn("touch_rpmh", &use, sizeof(use)) || !use) {
+	/* touch_rpmh=0: do not vote, for a board whose database cannot be read */
+	if (PE_parse_boot_argn("touch_rpmh", &use, sizeof(use)) && !use) {
 		return 0;
 	}
 	if (db->magic[0] != 0xdb || db->magic[1] != 0x30 || db->magic[2] != 0x03 || db->magic[3] != 0x0c) {
