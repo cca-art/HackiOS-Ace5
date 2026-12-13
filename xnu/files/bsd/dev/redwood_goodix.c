@@ -1467,7 +1467,7 @@ goodix_thread(__unused void *parameter, __unused wait_result_t result)
 	printf("goodix: se %p\n", (void *)se);
 	rsc = ml_io_map(RSC_PHYS, RSC_SIZE);
 	printf("goodix: rsc %p\n", (void *)rsc);
-	cmd_db = ml_io_map_wcomb(CMD_DB_PHYS, CMD_DB_SIZE);      /* memory, not registers: no alignment rules */
+	cmd_db = ml_io_map(CMD_DB_PHYS, CMD_DB_SIZE);           /* memory, not registers; a plain mapping reads it */
 	printf("goodix: cmd_db %p\n", (void *)cmd_db);
 	printf("goodix: bringing up\n");
 
