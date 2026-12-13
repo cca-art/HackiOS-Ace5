@@ -1,13 +1,21 @@
 diff --git a/xnuloader/loader_02_platform_cpu_ufs_survey.inc b/xnuloader/loader_02_platform_cpu_ufs_survey.inc
-index 05a8986..d01c8f2 100644
+index 05a8986..bfd9ec3 100644
 --- a/xnuloader/loader_02_platform_cpu_ufs_survey.inc
 +++ b/xnuloader/loader_02_platform_cpu_ufs_survey.inc
-@@ -22,7 +22,8 @@ psci_reset_attempt(void)
+@@ -22,7 +22,16 @@ psci_reset_attempt(void)
  static void
  reboot(void)
  {
 -	if (PLAT == &platform_annibale || kernel_resources_held || firmware_fault || !hc_take_back("before the reset")) {
-+	if (PLAT == &platform_annibale || PLAT == &platform_giulia || kernel_resources_held || firmware_fault ||
++	if (PLAT == &platform_giulia) {
++		/* No reset on this port: PSCI SYSTEM_RESET and the UEFI reset service both land in EDL
++		 * (900E). Stay in the command loop with the log available; a person power-cycles when
++		 * Android is wanted. */
++		print("giulia: not resetting (this port's resets enter EDL); the loader stays here\n");
++		set_result("reset-held", 0, 0);
++		return;
++	}
++	if (PLAT == &platform_annibale || kernel_resources_held || firmware_fault ||
 +	    !hc_take_back("before the reset")) {
  		/* the direct door first: takeback, log flush and the UEFI reset callbacks could all
  		 * reach storage while the kernel may still own it */
@@ -118,19 +126,22 @@ index f9183b4..f34161c 100644
  	if (checkpoint == CHECKPOINT_SELFTEST) {
  		kernel_mpidr = this_mpidr;
 diff --git a/xnuloader/loader_06_usb_entry.inc b/xnuloader/loader_06_usb_entry.inc
-index c97ea77..736f892 100644
+index c97ea77..ca64562 100644
 --- a/xnuloader/loader_06_usb_entry.inc
 +++ b/xnuloader/loader_06_usb_entry.inc
-@@ -949,7 +949,7 @@ fb_command(char *cmd)
+@@ -949,6 +949,11 @@ fb_command(char *cmd)
  				(void)nvram_fastboot_set();
  			}
  			fb_reply("OKAY", "");
--			if (PLAT == &platform_annibale || kernel_resources_held || firmware_fault) {
-+			if (PLAT == &platform_annibale || PLAT == &platform_giulia || kernel_resources_held || firmware_fault) {
++			if (PLAT == &platform_giulia) {
++				set_result("reset-held", 0, 0);
++				compose_logs(NULL, 0);
++				continue;
++			}
+ 			if (PLAT == &platform_annibale || kernel_resources_held || firmware_fault) {
  				/* annibale matches ArmPsciResetSystemLib; on any platform a held or faulted
  				 * state takes the same direct door before the stall and the callbacks. A
- 				 * return means no reset: the loop below stays usable and owns the cable. */
-@@ -1141,7 +1141,7 @@ efi_main(efi_handle image, efi_system_table *st)
+@@ -1141,7 +1146,7 @@ efi_main(efi_handle image, efi_system_table *st)
  		print("display %d x %d at %x\n", (uint64_t)SCREEN.width, (uint64_t)SCREEN.height, SCREEN.base);
  	}
  	print("platform %s\n", PLAT->name);
