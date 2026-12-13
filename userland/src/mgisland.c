@@ -20,7 +20,7 @@
 #define CACHE "/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist"
 #define EXTRA_KEY "oPeik/9e8lQWMszEjbPzng"
 #define SUBTYPE_KEY "ArtworkDeviceSubType"
-#define NEW_SUBTYPE 2556   /* iPhone 14 Pro; 2796 is the 14 Pro Max */
+#define NEW_SUBTYPE 2796   /* iPhone 14 Pro Max: the subtype the loader's device tree carries */
 #define WAIT_SECONDS 40
 
 static int
