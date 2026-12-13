@@ -97,7 +97,7 @@
  	bsd_init_kprintf("calling VFS_ROOT\n");
  	/* Get the vnode for '/'.  Set fdp->fd_fd.fd_cdir to reference it. */
  	if (VFS_ROOT(mountlist.tqh_first, &init_rootvnode, vfs_context_kernel())) {
-@@ -1090,6 +1106,25 @@
+@@ -1090,6 +1106,36 @@
  
  	bsd_init_kprintf("bsd_do_post - done");
  
@@ -108,9 +108,20 @@
 +	 * kernel has mounted the root already and does not look at rd= again.
 +	 */
 +	{
++		static const char want[] = "rd=ufs_";
 +		char *cmd = PE_boot_args();
-+		char *p = (cmd != NULL) ? strstr(cmd, "rd=ufs_") : NULL;
++		char *p = NULL;
 +
++		for (char *c = cmd; c != NULL && *c != 0 && p == NULL; c++) {
++			unsigned i = 0;
++
++			while (want[i] != 0 && c[i] == want[i]) {
++				i++;
++			}
++			if (want[i] == 0) {
++				p = c;
++			}
++		}
 +		if (p != NULL) {
 +			p[3] = 'm';
 +			p[4] = 'd';
