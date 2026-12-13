@@ -1180,6 +1180,12 @@ station_scan(struct lx_radio *radio, const uint8_t *name, unsigned name_length, 
 		for (int i = 0; has != NULL && i < has->n_channels; i++) {
 			bool wanted = what == NULL || what->frequency_count == 0;
 
+			/* 6 GHz: this firmware's regulatory domain has none of it, and scanning it is most
+			 * of what a "scan every channel" costs (60 of the 100 channels wifid asks for). */
+			if (has->channels[i].center_freq >= 5925) {
+				continue;
+			}
+
 			for (unsigned k = 0; what != NULL && k < what->frequency_count && !wanted; k++) {
 				wanted = what->frequencies[k] == has->channels[i].center_freq;
 			}
