@@ -860,8 +860,8 @@ ufs_ioctl(dev_t dev, u_long cmd, caddr_t data, __unused int fflag, __unused proc
 {
 	uint32_t part = (uint32_t)minor(dev), native;
 
-	if (!ufs_ready || part >= ufs_parts) {
-		return ENXIO;
+	if (ufs_page == NULL || part >= ufs_parts) {
+		return ENXIO;           /* the page is enough: the root mount asks before devfs exists */
 	}
 	native = ufs_page->part[part].block_size;
 	switch (cmd) {
@@ -909,7 +909,7 @@ ufs_psize(dev_t dev)
 {
 	uint32_t part = (uint32_t)minor(dev);
 
-	return ufs_ready && part < ufs_parts ? (int)ufs_bsize[part] : -1;
+	return ufs_page != NULL && part < ufs_parts ? (int)ufs_bsize[part] : -1;
 }
 
 /*
