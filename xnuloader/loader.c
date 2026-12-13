@@ -1660,6 +1660,9 @@ static int block_probe_requested;       /* ufs_probe=1: block_io2_probe() at blo
 static efi_block_io *block_bios[BLOCK_MAX_PARTS];
 static int block_enabled;
 static int block_write_requested;       /* ufs_write=1 on the command line */
+/* ufs_darwin_lba=/ufs_darwin_blocks=: a window named on the command line, served over the unit */
+static uint64_t block_darwin_lba, block_darwin_blocks;
+static int block_darwin_synthetic;
 static int block_write_part = -1;       /* the only partition a write may reach; -1: none, writes refused */
 static uint64_t block_writes, block_writes_refused, block_write_bytes;
 
@@ -2043,6 +2046,37 @@ block_start(void)
 		bp->flags = BLOCK_PART_UNIT;
 		block_bios[block_shared.parts++] = units[u].bio;
 	}
+	/*
+	 * A darwin named on the command line: the port's own window over the tail of unit 0, with
+	 * nothing of the GPT about it. The kernel is told the same two numbers, so the partition it
+	 * sees and the writes it asks for land where its own driver expects. A window that does not
+	 * lie inside unit 0 is refused here, before anything is written.
+	 */
+	if (block_write_requested && block_darwin_blocks != 0 && nunits > 0 &&
+	    block_darwin_lba + block_darwin_blocks <= units[0].bio->media->last_block + 1) {
+		struct loader_block_part *bp = &block_shared.part[block_shared.parts];
+		static const char name[] = "darwin";
+
+		memset(bp, 0, sizeof(*bp));
+		for (unsigned i = 0; i < sizeof(name); i++) {
+			bp->name[i] = name[i];
+		}
+		bp->block_size = 4096;
+		bp->blocks = block_darwin_blocks;
+		bp->start_lba = block_darwin_lba;
+		bp->unit = 0;
+		bp->lun = units[0].lun;
+		block_bios[block_shared.parts] = units[0].bio;
+		block_write_part = (int)block_shared.parts;
+		block_darwin_synthetic = 1;
+		block_shared.parts++;
+		print("ufs: darwin from the command line: %d..%d of unit 0 (%d MB), writes from block %d on\n",
+		    block_darwin_lba, block_darwin_lba + block_darwin_blocks - 1,
+		    (int)(block_darwin_blocks * 4096 >> 20), BLOCK_WRITE_FIRST);
+	} else if (block_write_requested && block_darwin_blocks != 0) {
+		print("ufs: the darwin named on the command line does not lie inside unit 0: refused\n");
+	}
+
 	/* the kernel's own transfer list: this loader's area, if the controller is as UEFI keeps it */
 	if (hc_known && hc_list_is_uefis() && hc_rd(HC_UTRLDBR) == 0 && (hc_rd(HC_HCE) & 1)) {
 		memset(hc_area, 0, sizeof(hc_area));
@@ -2166,7 +2200,7 @@ block_poll(void)
 {
 	uint64_t ask = (uint64_t)(uintptr_t)&block_shared.ask;
 	uint32_t request, part, op;
-	uint64_t lba, count, bytes, started;
+	uint64_t lba, count, bytes, started, io_lba;
 	efi_status s = 0x8000000000000002ULL;     /* EFI_INVALID_PARAMETER: a request out of bounds */
 
 	/* the kernel writes the request into memory past this core's cache: look at memory */
@@ -2181,11 +2215,17 @@ block_poll(void)
 	op = block_shared.ask.op;
 	started = READ_SYSREG(CNTVCT_EL0);
 	bytes = 0;
+	io_lba = lba;
 	if (part < block_shared.parts && count != 0 && count <= BLOCK_BUFFER_SIZE / block_shared.part[part].block_size &&
 	    lba < block_shared.part[part].blocks && count <= block_shared.part[part].blocks - lba) {
 		efi_block_io *bio = block_bios[part];
 
 		bytes = count * block_shared.part[part].block_size;
+		if (block_darwin_synthetic && (int)part == block_write_part) {
+			io_lba = lba + block_darwin_lba;        /* the window is at an offset of the unit */
+		} else {
+			io_lba = lba;
+		}
 		if (!hc_list_is_uefis()) {
 			/* the kernel's own list is in: UEFI's driver must not ring now (the kernel should not ask) */
 			if (hc_refused_reads++ < 4) {
@@ -2214,10 +2254,10 @@ block_poll(void)
 				flush_dcache((uint64_t)(uintptr_t)block_buffer,
 				    (uint64_t)(uintptr_t)block_buffer + bytes);
 				want = ufs_crc32(block_buffer, bytes);
-				s = bio->write_blocks(bio, bio->media->media_id, lba, bytes, block_buffer);
+				s = bio->write_blocks(bio, bio->media->media_id, io_lba, bytes, block_buffer);
 				if (!EFI_ERROR(s)) {
 					bio->flush_blocks(bio);
-					s = bio->read_blocks(bio, bio->media->media_id, lba, bytes, block_buffer);
+					s = bio->read_blocks(bio, bio->media->media_id, io_lba, bytes, block_buffer);
 					flush_dcache((uint64_t)(uintptr_t)block_buffer,
 					    (uint64_t)(uintptr_t)block_buffer + bytes);
 					if (!EFI_ERROR(s) && ufs_crc32(block_buffer, bytes) != want) {
@@ -2232,7 +2272,7 @@ block_poll(void)
 				}
 			}
 		} else if (op == BLOCK_OP_READ) {
-			s = bio->read_blocks(bio, bio->media->media_id, lba, bytes, block_buffer);
+			s = bio->read_blocks(bio, bio->media->media_id, io_lba, bytes, block_buffer);
 			/* what the controller wrote is in memory; drop whatever this core held of the buffer */
 			flush_dcache((uint64_t)(uintptr_t)block_buffer, (uint64_t)(uintptr_t)block_buffer + bytes);
 		} else {
@@ -2959,6 +2999,12 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		block_probe_requested |= starts_with(c, "ufs_probe=1") && (c == pi.cmdline || c[-1] == ' ');
 		block_write_requested |= HACKIOS_STORAGE_WRITES && starts_with(c, "ufs_write=1") && (c == pi.cmdline || c[-1] == ' ') &&
 		    (c[11] == 0 || c[11] == ' ');
+		if (starts_with(c, "ufs_darwin_lba=") && (c == pi.cmdline || c[-1] == ' ')) {
+			block_darwin_lba = parse_number(c + 15, 10);
+		}
+		if (starts_with(c, "ufs_darwin_blocks=") && (c == pi.cmdline || c[-1] == ' ')) {
+			block_darwin_blocks = parse_number(c + 18, 10);
+		}
 		hc_requested |= starts_with(c, "ufs_native=") && (c == pi.cmdline || c[-1] == ' ') && c[11] >= '1' &&
 		    c[11] <= '9';
 	}
