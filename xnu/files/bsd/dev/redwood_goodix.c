@@ -1534,10 +1534,16 @@ redwood_goodix_init(void)
 	thread_t thread;
 
 	if (!PE_parse_boot_argn("touchscreen", &enabled, sizeof(enabled)) || !enabled) {
+		printf("goodix: not started (touchscreen=%u)\n", enabled);
 		return;
 	}
 	PE_parse_boot_argn("touch_flip", &flip, sizeof(flip));
-	if (kernel_thread_start(goodix_thread, NULL, &thread) == KERN_SUCCESS) {
-		thread_deallocate(thread);
+	{
+		kern_return_t kr = kernel_thread_start(goodix_thread, NULL, &thread);
+
+		printf("goodix: started from init: %d\n", (int)kr);
+		if (kr == KERN_SUCCESS) {
+			thread_deallocate(thread);
+		}
 	}
 }

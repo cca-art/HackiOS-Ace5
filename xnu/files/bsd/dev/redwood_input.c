@@ -404,6 +404,7 @@ redwood_input_init(void)
 
 		/* touch_goodix=0: this board's panel is not Goodix's, leave its driver out */
 		(void)PE_parse_boot_argn("touch_goodix", &goodix, sizeof(goodix));
+		printf("input: goodix switch %u\n", goodix);
 		if (goodix) {
 			redwood_goodix_init();
 		}
