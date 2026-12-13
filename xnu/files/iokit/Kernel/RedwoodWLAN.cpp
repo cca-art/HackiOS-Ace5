@@ -131,6 +131,8 @@ RedwoodWLANStart(const char * interface, const uint8_t * address)
 	if (publish(wlan, controller, "RedwoodWLAN") == NULL) {
 		IOLog("RedwoodWLAN: the service did not start\n");
 	} else {
+		IOLog("RedwoodWLAN: %s is published (IO80211Controller + IONetworkInterface, BSD Name %s)\n",
+		    interface, interface);
 		wlan->release();
 	}
 	controller->release();
