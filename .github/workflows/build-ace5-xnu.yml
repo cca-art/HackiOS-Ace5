@@ -3,6 +3,11 @@ name: Build Ace5 XNU kernel
 # 只编译内核，不碰设备。产物：mach.ace5-public
 on:
   workflow_dispatch:
+    inputs:
+      xnu_arch:
+        description: 'kernel architecture (arm64 or arm64e)'
+        required: false
+        default: 'arm64'
 
 permissions:
   contents: read
@@ -96,6 +101,8 @@ jobs:
           fi
 
       - name: 编译内核
+        env:
+          XNU_ARCH: ${{ github.event.inputs.xnu_arch || 'arm64' }}
         run: |
           ./xnu-build.sh -j"$(nproc)" build
           mkdir -p out/giulia-kernel
