@@ -120,6 +120,21 @@ jobs:
           sha256sum out/giulia-kernel/mach.ace5-public
           file out/giulia-kernel/mach.ace5-public || true
 
+      - name: 编译 mgisland（灵动岛的 MobileGestalt 伪造）
+        run: |
+          export PATH="$PWD/xnu-deps/host/bin:$PATH"
+          xnu-clang -arch arm64 -isysroot "$THEOS/sdks/iPhoneOS16.5.sdk" -O1 \
+            -framework CoreFoundation -o mgisland userland/src/mgisland.c
+          file mgisland || true
+          ls -l mgisland
+
+      - name: 上传 mgisland
+        uses: actions/upload-artifact@v4
+        with:
+          name: mgisland
+          path: mgisland
+          if-no-files-found: error
+
       - name: 上传内核
         uses: actions/upload-artifact@v4
         with:
