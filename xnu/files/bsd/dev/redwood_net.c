@@ -188,15 +188,14 @@ net_ioctl(ifnet_t ifp, u_long command, void *data)
 	user_addr_t list;
 	errno_t error = 0;
 
-	if (net_link->wireless && net_ioctls_said < 80) {
+	if (net_link->wireless && net_ioctls_said < 160) {
 		char who[32] = "?";
 
-		/* (while iOS's Wi-Fi side is being got to talk to this: who asks the interface what) */
+		/* (while iOS's Wi-Fi side is being got to talk to this: who asks the interface what;
+		 * configd's SIOCAIFADDR is the one that would put the DHCP lease on en0) */
 		proc_selfname(who, sizeof(who));
-		if (strcmp(who, "configd") != 0) {
-			net_ioctls_said++;
-			printf("net: en0 is asked %#lx by %s\n", command, who);
-		}
+		net_ioctls_said++;
+		printf("net: en0 is asked %#lx by %s\n", command, who);
 	}
 	switch (command) {
 	case SIOCSIFADDR:
