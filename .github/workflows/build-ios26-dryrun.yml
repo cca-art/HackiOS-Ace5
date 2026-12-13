@@ -49,9 +49,6 @@ jobs:
       - name: apply（上游源码 + 补丁）
         run: cd upstream && ./xnu26/apply.sh
 
-      - name: Ace 5 驱动（替换 K90）
-        run: bash ios26/giulia/drivers.sh upstream
-
       - name: 依赖 stage1
         run: cd upstream && ./xnu26/deps-macos.sh --stage1
 
