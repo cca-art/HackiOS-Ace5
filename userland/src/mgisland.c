@@ -8,12 +8,15 @@
  * it reads the new cache.
  */
 #include <CoreFoundation/CoreFoundation.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/sysctl.h>
+#include <sys/mount.h>
+#include <limits.h>
 #include <sys/types.h>
 #include <unistd.h>
 
@@ -81,9 +84,43 @@ save_plist(CFPropertyListRef plist)
 	return ok;
 }
 
+static int
+app_link(const char *mapping)
+{
+	char spec[PATH_MAX];
+	const char *eq = strchr(mapping, '=');
+	if (eq == NULL || eq == mapping) {
+		printf("applink: expected /path/in/Applications=/path/to/app\n");
+		return 1;
+	}
+	snprintf(spec, sizeof(spec), "%.*s", (int) (eq - mapping), mapping);
+	/* an empty synthetic directory of the volume: this is the one call that accepts no target and
+	 * therefore has no same-volume rule; it is what init puts a mount point on */
+	if (sysctlbyname("kern.apfs_synthetic", NULL, NULL, (void *) spec, strlen(spec)) != 0 &&
+	    errno != EEXIST) {
+		printf("applink: synthetic dir %s: %s\n", spec, strerror(errno));
+		return 1;
+	}
+	if (mount("bindfs", spec, MNT_RDONLY, (void *) (eq + 1)) != 0) {
+		printf("applink: bindfs %s on %s: %s\n", eq + 1, spec, strerror(errno));
+		return 1;
+	}
+	printf("applink: %s on %s\n", eq + 1, spec);
+	return 0;
+}
+
 int
 main(int argc, char **argv)
 {
+	if (argc > 2 && strcmp(argv[1], "link") == 0) {
+		int rc = app_link(argv[2]);
+		if (getenv("APPLINK_KILL") && springboard_pid() > 0) {
+			sleep(1);
+			kill(springboard_pid(), SIGKILL);
+			printf("applink: SpringBoard restarted to show it\n");
+		}
+		return rc;
+	}
 	printf("mgisland: waiting for the MobileGestalt cache\n");
 	fflush(stdout);
 	for (int i = 0; i < WAIT_SECONDS; i++) {
